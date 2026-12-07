@@ -36,8 +36,10 @@ record -> syzygy Sample):
     cmo_assay           -> gene_panel            (fallback: ASSAY_MAPPING[assay])
     type ("T"/"N")      -> tumor_or_normal       (TUMOR / NORMAL)
     "DMP" (constant)    -> sample_type           (provenance marker)
-    False (constant)    -> consent               (PLACEHOLDER — see CONSENT
-                                                  below; NOT part_c_consent)
+    consent (bool)      -> consent               (real value when the record
+                                                  carries it; else False —
+                                                  see CONSENT below; NEVER
+                                                  part_c_consent)
     bam_path            -> additional_metadata   (envelope bam path, verbatim)
     path_checks         -> additional_metadata   (envelope pathChecks, verbatim)
     bam_exists          -> additional_metadata   (1 iff path non-empty AND every
@@ -46,11 +48,17 @@ record -> syzygy Sample):
                                                   original key; null/empty
                                                   values skipped)
 
-CONSENT: ``consent`` is a PLACEHOLDER ``False`` for every DMP record.
-The real consent source is a FUTURE, DIFFERENT ACELA field whose name is
-not yet determined (Allan 2026-11-20) — it is NOT ``part_c_consent``,
-which is stored verbatim in ``additional_metadata`` and must never drive
-``Sample.consent``. Do not wire any payload key to ``consent`` here.
+CONSENT: the real consent source is the ACELA ``bam.consent`` boolean
+column (identified + wired by Allan 2026-12-07), delivered as the
+``consent`` key of the export envelope's metadata (the column is NOT in
+ACELA's entity-driven API/outbox payload — the direct-DB export adds it).
+A record carrying ``consent`` sets ``Sample.consent`` from it; a record
+without the key leaves the default ``False`` (fail-closed: unknown means
+non-consented, matching the pre-wire placeholder behavior). It is NOT
+``part_c_consent``, which is stored verbatim in ``additional_metadata``
+and must never drive ``Sample.consent`` (audited: the two diverge —
+part_c=1 implies consent=true, but 273k rows are consent=true with
+part_c=0).
 
 ``bam_path`` / ``path_checks`` / ``bam_exists`` land in the JSON
 ``additional_metadata`` column (no migration — same precedent as
@@ -98,6 +106,7 @@ EXCLUDED_DMP_KEYS = (
     "cmo_assay",
     "assay",
     "anon_id",
+    "consent",
 )
 
 
@@ -247,14 +256,14 @@ def to_dmp_sample_kwargs(sample_id: str, meta: dict) -> dict:
         additional_metadata=unmapped_metadata(meta) or None,
         errors=None,
     )
-    # PLACEHOLDER (user decision 2026-11-05; ACELA contract 2026-11-20):
-    # every DMP sample is recorded as non-consented (consent=False) until
-    # the payload carries the real consent value. The real source is a
-    # FUTURE, DIFFERENT ACELA field whose name is TBD — it is NOT
-    # part_c_consent, which is stored verbatim in additional_metadata and
-    # must never drive Sample.consent. This is the SINGLE placeholder
-    # point; do not guess or hardcode a payload key here.
-    kw["consent"] = False
+    # CONSENT (real source wired by Allan 2026-12-07; supersedes the
+    # 2026-11-05 placeholder): the ACELA bam.consent column arrives as the
+    # ``consent`` metadata key of the direct-DB export envelope. When the
+    # record carries it, its truthiness drives Sample.consent; when absent
+    # the default stays False (fail-closed — unknown == non-consented, the
+    # old placeholder behavior). part_c_consent NEVER drives this column;
+    # it remains verbatim in additional_metadata.
+    kw["consent"] = bool(meta["consent"]) if meta.get("consent") is not None else False
     return kw
 
 
