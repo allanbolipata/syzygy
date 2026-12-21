@@ -962,6 +962,10 @@ def _dmp_field_source_absent(payload: Dict[str, Any], column: str) -> bool:
         return not isinstance(patient, dict) or "cmo" not in patient
     if column == "anon_id":
         return "anon_id" not in payload
+    if column == "consent":
+        # Real consent (ACELA bam.consent via the export envelope): a
+        # partial re-send without the key must not reset a stored value.
+        return "consent" not in payload
     return False
 
 

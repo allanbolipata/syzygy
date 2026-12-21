@@ -163,6 +163,27 @@ def test_dmp_full_record_created(db):
     assert row.additional_metadata["tumor_type"] == "lung"
 
 
+def test_dmp_consent_real_value_stored(db):
+    # ACELA bam.consent via the export envelope's metadata consent key
+    # (wired by Allan 2026-12-07): true and false both land on the column.
+    dispatch(db, DMP_SAMPLE, _dmp_record(consent=True))
+    assert _get_dmp_row(db).consent is True
+    dispatch(db, DMP_SAMPLE, _dmp_record(consent=False))
+    assert _get_dmp_row(db).consent is False
+
+
+def test_dmp_consent_absent_defaults_false_and_never_resets(db):
+    # Fail-closed on create: no consent key -> False.
+    dispatch(db, DMP_SAMPLE, _dmp_record())
+    assert _get_dmp_row(db).consent is False
+    # Stored True must survive a partial re-send WITHOUT the consent key
+    # (source-absent guard, like the other fallback-derived columns).
+    dispatch(db, DMP_SAMPLE, _dmp_record(consent=True))
+    assert _get_dmp_row(db).consent is True
+    dispatch(db, DMP_SAMPLE, {"sample": "P-7700123-T01-IM6", "coverage": 42})
+    assert _get_dmp_row(db).consent is True
+
+
 def test_dmp_partial_record_no_clobber(db):
     dispatch(db, DMP_SAMPLE, _dmp_record())
     # A partial re-send carrying only some fields must update those and

@@ -117,16 +117,31 @@ def test_parse_dmp_patient_matches_reference_parse():
 
 def test_consent_placeholder_false():
     kw = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta())
-    # PLACEHOLDER default (user decision 2026-11-05): every DMP sample is
-    # recorded as non-consented until the DMP payload carries the real
-    # consent value.
+    # Fail-closed default: a record WITHOUT the consent key stays False
+    # (unknown == non-consented; supersedes the 2026-11-05 placeholder,
+    # real source wired by Allan 2026-12-07).
     assert kw["consent"] is False
-    # The placeholder does NOT read any payload key (the real source field
-    # name is not agreed yet): a truthy consent-ish flag in the payload
-    # still yields False and stays verbatim in additional_metadata.
+    # part_c_consent NEVER drives Sample.consent (audited divergent from
+    # the real consent column): a truthy part_c stays verbatim in
+    # additional_metadata and consent remains the default.
     kw2 = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta(part_c_consent=1))
     assert kw2["consent"] is False
     assert kw2["additional_metadata"]["part_c_consent"] == 1
+
+
+def test_consent_real_value_true_and_false():
+    # The ACELA bam.consent column arrives as the metadata ``consent`` key
+    # of the direct-DB export envelope (Allan 2026-12-07).
+    kw = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta(consent=True))
+    assert kw["consent"] is True
+    kw0 = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta(consent=False))
+    assert kw0["consent"] is False
+    # Column-mapped: excluded from additional_metadata (no duplicate).
+    assert "consent" not in (kw["additional_metadata"] or {})
+    # part_c_consent still rides along verbatim alongside the real value.
+    kwc = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta(consent=True, part_c_consent=0))
+    assert kwc["consent"] is True
+    assert kwc["additional_metadata"]["part_c_consent"] == 0
 
 
 def test_additional_metadata_carrying_every_unmapped_key_verbatim():
