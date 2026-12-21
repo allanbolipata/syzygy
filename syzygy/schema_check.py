@@ -27,9 +27,13 @@ from __future__ import annotations
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-#: (table, column) -> migration script that adds it. Keep in sync with
-#: scripts/migrate_*.py; tests/test_schema_check.py asserts every listed
-#: column exists in the current models (typo guard).
+#: (table, column) -> migration script that adds it. Legacy-era columns
+#: map to their scripts/migrate_*.py twin; post-alembic columns (BAM
+#: registry, ticket C1) map to scripts/alembic_bootstrap.py, which runs
+#: ``alembic upgrade head`` — there is no legacy script for them. Keep in
+#: sync with alembic/versions/; tests/test_schema_check.py asserts every
+#: listed column exists in the current models (typo guard) and every
+#: named script exists under scripts/.
 SCHEMA_REQUIREMENTS: dict[tuple[str, str], str] = {
     ("samples", "patient__dmp"): "migrate_patient_columns.py",
     ("samples", "anon_id"): "migrate_patient_columns.py",
@@ -38,6 +42,11 @@ SCHEMA_REQUIREMENTS: dict[tuple[str, str], str] = {
     ("samples", "dmp_ver_key"): "migrate_dmp_generated_columns.py",
     ("samples", "dmp_pool_id_key"): "migrate_dmp_generated_columns.py",
     ("samples", "sample_type_norm"): "migrate_dmp_generated_columns.py",
+    # BAM registry (BAM_REGISTRY_TICKETS.md C1): the ACELA source-deletion
+    # flag and the change-guard counter, added by alembic revision
+    # 0009_add_bam_registry_columns.
+    ("samples", "source_active"): "alembic_bootstrap.py",
+    ("samples", "change_seq"): "alembic_bootstrap.py",
 }
 
 

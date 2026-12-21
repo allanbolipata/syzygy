@@ -404,3 +404,68 @@ def test_pg_upgrade_then_downgrade_base(pg_url, scratch_db):
     # keeps its own bookkeeping table — that is documented alembic behavior,
     # not a leaked revision.
     assert tables <= {"alembic_version"}, tables
+
+
+def _bam_registry_columns(url: str) -> dict:
+    """``{column_name: (data_type, is_nullable)}`` for the two C1 columns
+    (empty dict when both are absent)."""
+    eng = create_engine(url)
+    try:
+        with eng.connect() as conn:
+            return {
+                r[0]: (r[1], r[2])
+                for r in conn.execute(
+                    text(
+                        "SELECT column_name, data_type, is_nullable "
+                        "FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() "
+                        "AND table_name = 'samples' "
+                        "AND column_name IN ('source_active', 'change_seq')"
+                    )
+                ).all()
+            }
+    finally:
+        eng.dispose()
+
+
+def test_pg_bam_registry_columns_upgrade_downgrade(pg_url, scratch_db):
+    """C1 (BAM_REGISTRY_TICKETS.md): 0009 carries ``samples.source_active``
+    (BOOLEAN NULL — the ACELA ``active`` flag, NULL = legacy/active) and
+    ``samples.change_seq`` (BIGINT NULL — the compare-and-skip write
+    guard). Simulate the pre-C1 state (a 0008-era database: the create_all
+    schema minus the two columns), stamp it at 0008 and upgrade: the
+    revision adds exactly the two columns with the right shape; a second
+    upgrade is a no-op (the 0004/0005 idempotency contract); the downgrade
+    drops exactly them and lands back at 0008."""
+    eng = create_engine(scratch_db)
+    Base.metadata.create_all(eng)
+    eng.dispose()
+    # Pre-C1 state: the model declares the columns, a 0008-era database
+    # did not have them.
+    eng = create_engine(scratch_db)
+    try:
+        with eng.begin() as conn:
+            conn.execute(text("ALTER TABLE samples DROP COLUMN source_active"))
+            conn.execute(text("ALTER TABLE samples DROP COLUMN change_seq"))
+    finally:
+        eng.dispose()
+    assert _bam_registry_columns(scratch_db) == {}
+
+    _alembic(scratch_db, "stamp", "0008_cmo_sample_name_index")
+    _alembic(scratch_db, "upgrade", "head")
+
+    assert _bam_registry_columns(scratch_db) == {
+        "source_active": ("boolean", "YES"),
+        "change_seq": ("bigint", "YES"),
+    }
+    assert _version_rows(scratch_db) == [HEAD_REVISION]
+
+    # Re-application is a no-op.
+    before = _column_snapshot(scratch_db)
+    _alembic(scratch_db, "upgrade", "head")
+    assert _column_snapshot(scratch_db) == before
+
+    # Downgrade drops exactly the two columns.
+    _alembic(scratch_db, "downgrade", "-1")
+    assert _bam_registry_columns(scratch_db) == {}
+    assert _version_rows(scratch_db) == ["0008_cmo_sample_name_index"]

@@ -164,3 +164,20 @@ def test_pg_detects_dropped_columns_and_names_scripts(pg_scratch_engine):
         conn.execute(text("ALTER TABLE samples ADD COLUMN dmp_patient_key TEXT"))
     remaining = {(t, c) for t, c, _ in find_missing_columns(pg_scratch_engine)}
     assert remaining == set()
+
+
+def test_pg_detects_dropped_bam_registry_columns(pg_scratch_engine):
+    """C1 rows (BAM_REGISTRY_TICKETS.md): the two BAM-registry columns
+    are detected when missing and named after scripts/alembic_bootstrap.py
+    — the post-alembic migration path (there is no legacy migrate script
+    for them; alembic revision 0009_add_bam_registry_columns adds them)."""
+    with pg_scratch_engine.begin() as conn:
+        conn.execute(text("ALTER TABLE samples DROP COLUMN source_active"))
+        conn.execute(text("ALTER TABLE samples DROP COLUMN change_seq"))
+
+    missing = find_missing_columns(pg_scratch_engine)
+    found = {(table, column): script for table, column, script in missing}
+    assert found[("samples", "source_active")] == "alembic_bootstrap.py"
+    assert found[("samples", "change_seq")] == "alembic_bootstrap.py"
+    # nothing else was flagged
+    assert len(missing) == 2
