@@ -966,6 +966,17 @@ def _dmp_field_source_absent(payload: Dict[str, Any], column: str) -> bool:
         # Real consent (ACELA bam.consent via the export envelope): a
         # partial re-send without the key must not reset a stored value.
         return "consent" not in payload
+    if column == "change_seq":
+        # BAM registry (BAM_REGISTRY_TICKETS.md C2): the ACELA monotonic
+        # change counter rides the envelope metadata; a partial re-send
+        # without the key must not clear a stored sequence — the live
+        # handler's compare-and-skip guard would go blind on the row.
+        return "change_seq" not in payload
+    if column == "source_active":
+        # BAM registry: active=false is a tombstone (keep the row, never
+        # pair it); a partial re-send without the active key must not
+        # clear it (source-absent pattern, like consent).
+        return "active" not in payload
     return False
 
 

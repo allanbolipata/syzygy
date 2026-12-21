@@ -184,6 +184,72 @@ def test_dmp_consent_absent_defaults_false_and_never_resets(db):
     assert _get_dmp_row(db).consent is True
 
 
+def test_dmp_bam_registry_fields_stored(db):
+    # BAM_REGISTRY_TICKETS.md C2: change_seq/bam_id/active ride the
+    # envelope metadata (same injection pattern as consent); the single
+    # translator point maps change_seq + active onto their columns and
+    # bam_id stays verbatim in additional_metadata.
+    result = dispatch(
+        db, DMP_SAMPLE, _dmp_record(change_seq=101, active=True, bam_id=555001)
+    )
+    assert result["status"] == "ok"
+    row = _get_dmp_row(db)
+    assert row.change_seq == 101
+    assert row.source_active is True
+    assert row.additional_metadata["bam_id"] == 555001
+    # A later re-send with a newer change_seq and active=false (source
+    # deletion tombstone — keep the row, never pair) updates both.
+    result = dispatch(db, DMP_SAMPLE, _dmp_record(change_seq=102, active=False))
+    assert result["status"] == "ok"
+    row = _get_dmp_row(db)
+    assert row.change_seq == 102
+    assert row.source_active is False
+
+
+def test_dmp_bam_registry_partial_never_clears_stored(db):
+    # A partial re-send without the keys must not clear the stored
+    # change_seq / source_active (source-absent guard, like consent) —
+    # otherwise the live compare-and-skip guard goes blind on the row.
+    dispatch(
+        db, DMP_SAMPLE, _dmp_record(change_seq=101, active=False, bam_id=555001)
+    )
+    result = dispatch(db, DMP_SAMPLE, {"sample": "P-7700123-T01-IM6", "coverage": 42})
+    assert result["status"] == "ok"
+    row = _get_dmp_row(db)
+    assert row.change_seq == 101        # not cleared
+    assert row.source_active is False   # tombstone survives
+    assert row.additional_metadata["bam_id"] == 555001  # metadata preserved
+    assert row.additional_metadata["coverage"] == 42    # updated
+
+
+def test_dmp_bam_registry_envelope_carries_fields(db):
+    # The backfill export SQL injects change_seq/bam_id/active into the
+    # envelope metadata; the handler flattens and stores them through
+    # the same translator point as flat records.
+    result = dispatch(db, DMP_SAMPLE, {
+        "path": "/dmp/mirror/impact468/I/T/dev.bam",
+        "metadata": {
+            "sample": "P-00ACEL03-T01-IM6",
+            "type": "T",
+            "assay": "IM6",
+            "patient": {"cmo": "ACEL03", "dmp": "P-00ACEL03"},
+            "cmo_assay": "IMPACT468",
+            "change_seq": 77,
+            "bam_id": 424242,
+            "active": True,
+        },
+        "pathChecks": {"mirror": {"status": "OK", "size_bytes": 1, "checked_at": "t"}},
+    })
+    assert result["status"] == "ok"
+    sample = db.scalar(
+        select(Sample).where(Sample.primary_id == "P-00ACEL03-T01-IM6")
+    )
+    assert sample is not None
+    assert sample.change_seq == 77
+    assert sample.source_active is True
+    assert sample.additional_metadata["bam_id"] == 424242
+
+
 def test_dmp_partial_record_no_clobber(db):
     dispatch(db, DMP_SAMPLE, _dmp_record())
     # A partial re-send carrying only some fields must update those and
