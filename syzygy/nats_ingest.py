@@ -1081,6 +1081,190 @@ def handle_dmp_sample(
     }
 
 
+# --- BAM registry live feed (ACELA_BAMS_ALL) -------------------------------
+
+# ACELA tags every bam-registry message with a schema name. IMPACT and
+# ACCESS are the values known today (identical payload vocabulary).
+# Unknown values are forward-tolerated: WARN and keep processing —
+# never reject on an unrecognized tag (DECIDED 2026-12-16).
+KNOWN_BAM_REGISTRY_SCHEMAS = ("IMPACT", "ACCESS")
+
+# Top-level bam-table columns that ride into the flat record under the
+# names to_dmp_sample_kwargs already reads, so the C2 mapping applies
+# unchanged (change_seq -> change_seq, active -> source_active, plus
+# consent and anon_id). `schema` and `visible` are deliberately absent:
+# schema is consumed by the forward-tolerance check, and visible is the
+# NATS-server/ACELA-internal split flag — both ignored, never stored.
+_BAM_REGISTRY_COLUMN_KEYS = ("consent", "change_seq", "active", "anon_id")
+# Provenance-only columns: not model columns, so they ride into
+# additional_metadata verbatim (unmapped-key pass-through). file_group
+# included — Sample.file_group stays the provenance tag "DMP BAMs"; the
+# ACELA file_group must never overwrite it (DECIDED 2026-12-16).
+_BAM_REGISTRY_PROVENANCE_KEYS = ("bam_id", "file_type", "file_group", "path_dms")
+
+
+def handle_bam_registry(db_session: Session, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Ingest one ACELA bam-registry live-feed message (ACELA_BAMS_ALL).
+
+    Wire shape (ACELA Java ``full()``, verified 2026-12-16): flat
+    top-level columns ``schema, bam_id, change_seq, visible, active,
+    consent, dmp_id, anon_id, cmo_id, file_type, file_group,
+    path_mirror, path_dms, mirror_status`` plus ``metadata`` — the
+    bam_metadata JSON carrying ``sample``/``type``/assay keys (the
+    dmp-sample envelope's metadata vocabulary).
+
+    Pipeline (BAM_REGISTRY_TICKETS.md C3):
+
+    1. ``schema`` forward tolerance: anything outside IMPACT/ACCESS logs
+       a WARN and keeps processing.
+    2. Flatten ``{**metadata, bam_path: path_mirror, bam_exists:
+       mirror_status == "OK"}`` plus the top-level columns above into
+       the flat DMP record vocabulary and hand it to
+       :func:`handle_dmp_sample`, so the upsert semantics (partial-safe,
+       source-absent no-clobber, audit via dispatch, NO pairing trigger)
+       are reused verbatim. ``dmp_id``/``cmo_id`` ride as the
+       translator's ``patient.dmp``/``patient.cmo`` vocabulary when
+       present; a metadata ``patient`` dict fills any gaps — both shapes
+       accepted. Top-level columns win over a same-named metadata key
+       (the live bam-table value is authoritative; the jsonb copy can
+       lag).
+    3. Tombstone rule (DECIDED 2026-12-16): ``active=false`` for an
+       UNKNOWN sample is skipped and logged — the backfill exports only
+       ``active=true``, so a deletion event must never CREATE a row. A
+       known sample keeps its row with ``source_active=false`` (stored
+       by the upsert below).
+    4. ``change_seq`` guard (DECIDED 2026-12-16): per-row
+       compare-and-skip — stored sequence present AND incoming <= stored
+       means a stale/replayed message: skip the write. A stored-NULL
+       (legacy/backfill-blind) row accepts anything; a missing incoming
+       sequence cannot be compared and is accepted (the None rule
+       leaves the stored sequence untouched).
+
+    ``visible`` is ignored (NATS-server/ACELA-internal split flag).
+    Skipped messages return ``status="skipped"`` — a 200 the consumer
+    acks; redelivery can never make a stale or unknown-sample message
+    valid.
+    """
+    if not isinstance(payload, dict):
+        logger.warning("nats bam-registry: payload is not a JSON object")
+        return {
+            "status": "error",
+            "detail": "bam-registry payload must be a JSON object",
+        }
+
+    schema = payload.get("schema")
+    if schema not in KNOWN_BAM_REGISTRY_SCHEMAS:
+        logger.warning(
+            "nats bam-registry: unknown schema %r — processing anyway "
+            "(forward tolerance)",
+            schema,
+        )
+
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        logger.warning("nats bam-registry: payload has no metadata object")
+        return {
+            "status": "error",
+            "detail": "bam-registry payload requires a metadata object",
+        }
+    sample_id = metadata.get("sample")
+    if not isinstance(sample_id, str) or not sample_id.strip():
+        logger.warning("nats bam-registry: metadata is missing a 'sample' id")
+        return {
+            "status": "error",
+            "detail": "bam-registry metadata is missing 'sample'",
+        }
+    sample_id = sample_id.strip()
+
+    active = payload.get("active")
+    incoming_seq = payload.get("change_seq")
+    bam_id = payload.get("bam_id")
+
+    existing = db_session.scalar(
+        select(Sample).where(Sample.primary_id == sample_id).limit(1)
+    )
+
+    # Tombstone rule: unknown bam + active=false -> skip + log. Never
+    # create a row from a deletion event.
+    if active is False and existing is None:
+        logger.warning(
+            "nats bam-registry: tombstone (active=false) for unknown "
+            "bam (bam_id=%s, change_seq=%s) — skipped, nothing created",
+            bam_id,
+            incoming_seq,
+        )
+        return {
+            "status": "skipped",
+            "detail": (
+                f"bam-registry tombstone for unknown bam (bam_id={bam_id}) "
+                "— skipped, nothing created"
+            ),
+            "summary": {
+                "bam_id": bam_id,
+                "change_seq": incoming_seq,
+                "action": "tombstone-unknown-bam",
+            },
+        }
+
+    # change_seq guard: stored sequence present AND incoming <= stored
+    # -> stale/replayed message, skip the write.
+    if (
+        existing is not None
+        and existing.change_seq is not None
+        and isinstance(incoming_seq, int)
+        and incoming_seq <= existing.change_seq
+    ):
+        logger.info(
+            "nats bam-registry: stale change_seq %s <= stored %s "
+            "(bam_id=%s) — skipped",
+            incoming_seq,
+            existing.change_seq,
+            bam_id,
+        )
+        return {
+            "status": "skipped",
+            "detail": (
+                f"bam-registry change_seq {incoming_seq} <= stored "
+                f"{existing.change_seq} — skipped"
+            ),
+            "summary": {
+                "bam_id": bam_id,
+                "change_seq": incoming_seq,
+                "stored_change_seq": existing.change_seq,
+                "action": "stale-change-seq",
+            },
+        }
+
+    # Flatten to the flat DMP record vocabulary, then reuse the
+    # dmp-sample upsert semantics verbatim.
+    flat: Dict[str, Any] = dict(metadata)
+    flat["bam_path"] = payload.get("path_mirror") or ""
+    flat["bam_exists"] = 1 if payload.get("mirror_status") == "OK" else 0
+    for key in _BAM_REGISTRY_COLUMN_KEYS + _BAM_REGISTRY_PROVENANCE_KEYS:
+        value = payload.get(key)
+        if value is not None:
+            flat[key] = value
+    dmp_id = payload.get("dmp_id")
+    cmo_id = payload.get("cmo_id")
+    if dmp_id is not None or cmo_id is not None:
+        patient = dict(flat.get("patient") or {})
+        if dmp_id is not None:
+            patient["dmp"] = dmp_id
+        if cmo_id is not None:
+            patient["cmo"] = cmo_id
+        flat["patient"] = patient
+
+    result = handle_dmp_sample(db_session, flat)
+    if result.get("status") == "ok":
+        result["summary"]["bam_id"] = bam_id
+        result["summary"]["change_seq"] = incoming_seq
+        result["detail"] = (
+            f"{result['detail']} (bam registry: bam_id={bam_id}, "
+            f"change_seq={incoming_seq})"
+        )
+    return result
+
+
 def dispatch(
     db_session: Session, subject: str, payload: Dict[str, Any] | List[Any]
 ) -> Dict[str, Any]:
@@ -1095,6 +1279,7 @@ def dispatch(
         settings.nats_sample_update_subject: handle_sample_update,
         settings.nats_cohort_validate_subject: cohort_validate_handler,
         settings.nats_dmp_sample_subject: handle_dmp_sample,
+        settings.nats_bam_registry_subject: handle_bam_registry,
     }
     handler = handlers.get(subject)
     if handler is None:

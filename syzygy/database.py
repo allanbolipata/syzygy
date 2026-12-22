@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     nats_dmp_sample_subject: str = (
         "MDB_STREAM.server.dmp-gateway.dmp-sample"
     )
+    # ACELA bam-registry live feed (BAM_REGISTRY_TICKETS.md C3): the prod
+    # subject is ACELA_BAMS_ALL on the external ACELA bus (Shape A: a
+    # standalone bam-consumer POSTs each message to /v1/ingest/nats under
+    # this subject; dispatch routes it to handle_bam_registry). Dev sets
+    # NATS_BAM_REGISTRY_SUBJECT=ACELA_BAMS_TEST.
+    nats_bam_registry_subject: str = "ACELA_BAMS_ALL"
 
     # NATS cohort (TEMPO) subjects (docs/nats_topics.md): ONE inbound
     # cohort topic — submit-vs-update needs no distinct subjects because
