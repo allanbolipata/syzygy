@@ -159,7 +159,7 @@ def settings_from_env(env: Optional[Mapping[str, str]] = None) -> ConsumerConfig
     )
 
 
-async def deliver(msg: Any, http: Any, app_url: str, token: str) -> bool:
+async def deliver(msg: Any, http: Any, app_url: str, token: str, stream: str) -> bool:
     """Deliver one NATS message to the app's ingest endpoint.
 
     Returns True ONLY on a 2xx response — the caller acks then. Every
@@ -167,6 +167,13 @@ async def deliver(msg: Any, http: Any, app_url: str, token: str) -> bool:
     False WITHOUT acking, so JetStream redelivers (C4 contract). The
     message payload is never logged (PHI rule); only the subject and
     the endpoint URL are.
+
+    The POSTed ``subject`` is the STREAM the consumer binds
+    (``ACELA_BAMS_TEST``/``ACELA_BAMS_ALL``), NOT the per-message NATS
+    subject (``acela.bamtest.<bam_id>``): the app dispatches on its
+    configured ``NATS_BAM_REGISTRY_SUBJECT``, which names the stream —
+    the per-message subject carries only the bam_id, already present in
+    the payload (staging UAT 422, 2026-12-22).
     """
     try:
         payload = json.loads(msg.data)
@@ -181,7 +188,7 @@ async def deliver(msg: Any, http: Any, app_url: str, token: str) -> bool:
     try:
         response = await http.post(
             url,
-            json={"subject": msg.subject, "payload": payload},
+            json={"subject": stream, "payload": payload},
             headers={"X-NATS-Token": token},
         )
     except Exception:
@@ -205,6 +212,7 @@ async def consume(
     token: str,
     batch_size: int,
     shutdown: asyncio.Event,
+    stream: str = DEFAULT_SUBJECT,
 ) -> None:
     """Fetch-and-deliver loop; returns when ``shutdown`` is set.
 
@@ -234,7 +242,7 @@ async def consume(
             if shutdown.is_set():
                 # Leave the rest of the batch unacked -> redelivery.
                 return
-            if await deliver(msg, http, app_url, token):
+            if await deliver(msg, http, app_url, token, stream):
                 await msg.ack()
 
 
@@ -334,7 +342,9 @@ async def _run() -> None:
     try:
         js = nc.jetstream()
         sub = await pull_subscribe_with_retry(js, cfg.subject, cfg.inbox_prefix)
-        await consume(sub, http, cfg.app_url, cfg.token, cfg.batch_size, shutdown)
+        await consume(
+            sub, http, cfg.app_url, cfg.token, cfg.batch_size, shutdown, cfg.subject
+        )
     finally:
         await http.aclose()
         await nc.close()

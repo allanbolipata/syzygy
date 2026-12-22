@@ -40,6 +40,7 @@ from bam_consumer.consumer import (
 )
 
 APP_URL = "http://host-gateway:8123"
+STREAM = "ACELA_BAMS_TEST"
 # Test credential values, assembled from fragments on purpose: this
 # host's tool-payload redactor rewrites credential-shaped literals
 # (string values assigned under password/token-shaped names) to ***
@@ -221,7 +222,7 @@ def test_settings_rejects_missing_or_bad_env(env, match):
 def test_deliver_posts_ingest_body_and_token_header():
     msg = _bam()
     http = FakeHttp([FakeResponse(200)])
-    assert _run(deliver(msg, http, APP_URL, TOKEN)) is True
+    assert _run(deliver(msg, http, APP_URL, TOKEN, STREAM)) is True
     assert len(http.posts) == 1
     post = http.posts[0]
     assert post["url"] == APP_URL + INGEST_PATH
@@ -231,21 +232,34 @@ def test_deliver_posts_ingest_body_and_token_header():
     assert post["json"]["payload"] == json.loads(msg.data)
 
 
+def test_deliver_posts_stream_not_per_message_subject():
+    # Staging UAT regression (2026-12-22): real ACELA messages carry the
+    # per-bam NATS subject (acela.bamtest.<id>); the POSTed dispatch
+    # subject must be the STREAM the consumer binds, or the app's
+    # exact-match dispatch 422s every message.
+    msg = _bam(bam_id="7", subject="acela.bamtest.7")
+    http = FakeHttp([FakeResponse(200)])
+    assert _run(deliver(msg, http, APP_URL, TOKEN, "ACELA_BAMS_TEST")) is True
+    post = http.posts[0]
+    assert post["json"]["subject"] == "ACELA_BAMS_TEST"
+    assert post["json"]["payload"]["bam_id"] == "7"
+
+
 def test_deliver_joins_app_url_with_trailing_slash():
     http = FakeHttp([FakeResponse(204)])
-    assert _run(deliver(_bam(), http, APP_URL + "/", TOKEN)) is True
+    assert _run(deliver(_bam(), http, APP_URL + "/", TOKEN, STREAM)) is True
     assert http.posts[0]["url"] == APP_URL + INGEST_PATH
 
 
 def test_deliver_returns_false_without_acking_on_5xx():
     msg = _bam()
     http = FakeHttp([FakeResponse(503)])
-    assert _run(deliver(msg, http, APP_URL, TOKEN)) is False
+    assert _run(deliver(msg, http, APP_URL, TOKEN, STREAM)) is False
 
 
 def test_deliver_returns_false_on_transport_exception():
     http = FakeHttp([httpx.ConnectError("app unreachable")])
-    assert _run(deliver(_bam(), http, APP_URL, TOKEN)) is False
+    assert _run(deliver(_bam(), http, APP_URL, TOKEN, STREAM)) is False
 
 
 def test_deliver_returns_false_on_undecodable_body_without_posting():
@@ -253,7 +267,7 @@ def test_deliver_returns_false_on_undecodable_body_without_posting():
     # JetStream redelivers it (strict C4 ack policy).
     msg = FakeMsg(raw=b"not-json")
     http = FakeHttp()
-    assert _run(deliver(msg, http, APP_URL, TOKEN)) is False
+    assert _run(deliver(msg, http, APP_URL, TOKEN, STREAM)) is False
     assert http.posts == []
 
 
