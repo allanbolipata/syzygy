@@ -963,6 +963,21 @@ Endpoints: `POST /v1/sample/{id}/redact` (optional `reason`) and
 `POST /v1/sample/{id}/unredact` (both idempotent);
 `GET /v1/sample/` gains a `redacted=true|false` filter.
 
+### Source deletion (BAM registry)
+
+The BAM-registry ingest (ACELA_BAMS_ALL) stamps samples with
+`samples.source_active` (NULL = legacy/active — the column postdates
+the rows; `false` = source deletion). A sample with
+`source_active == false` is excluded from pairing exactly like a
+redacted one: the same choke point (`is_pairable` in
+`pairing_service.py`), the same candidate-query and bulk-sweep
+exclusions (NULL stays pairable), the same 400 on an explicit trigger,
+and the same "listed but flagged" behaviour in candidate listings.
+Existing pairings are never retired by it. This **supersedes the
+2026-11-20 store-only decision** for the BAM-registry `active` flag
+(DMP_ACELA_ENVELOPE_TICKETS.md): `active` now drives pairing
+exclusion, not just storage (BAM_REGISTRY_TICKETS.md ticket C5).
+
 ## Tests
 
     pip install -r requirements-dev.txt

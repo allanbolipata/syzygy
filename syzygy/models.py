@@ -67,8 +67,11 @@ class Sample(Base):
     # the ACELA ``active`` flag. NULL = legacy/active (the column
     # postdates the rows); False = source deletion — keep the row, but
     # never pair it (excluded from new-pairing candidates; existing
-    # pairings untouched — mirrors ``redacted`` semantics; the exclusion
-    # lands with ticket C5).
+    # pairings untouched — mirrors ``redacted`` semantics). The exclusion
+    # shipped with ticket C5: candidate queries + bulk sweeps skip
+    # ``source_active == False``, and an explicit trigger on such a
+    # sample is a 400. This supersedes the 2026-11-20 store-only
+    # decision for ``active``.
     source_active: Mapped[Optional[bool]] = mapped_column(sa.Boolean, nullable=True)
     # BAM registry: the ACELA monotonic change counter — the per-row
     # compare-and-skip write guard (stored value present AND incoming
