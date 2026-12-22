@@ -49,6 +49,8 @@ appears in compose files, commits, or logs):
                         ingest endpoint is fail-closed, so an unset
                         token means every POST is rejected and nothing
                         is ever acked)
+* ``INBOX_PREFIX``      NATS inbox prefix (default ``_INBOX_syzygy`` —
+                        the only one ACELA's ACL lets us subscribe)
 """
 import asyncio
 import json
@@ -70,6 +72,11 @@ DURABLE = "syzygy"
 # Default subject: the dev/test stream mirrors the prod schema; prod
 # overrides via NATS_SUBJECT=ACELA_BAMS_ALL in the host environment.
 DEFAULT_SUBJECT = "ACELA_BAMS_TEST"
+# Inbox prefix ACELA's ACL lets us subscribe (nats/nats.conf: subscribe
+# allow ["_INBOX_syzygy.>"]; the default _INBOX is DENIED — the 2026-12-22
+# staging permissions violation). Mirrors ACELA's own per-user pattern
+# (_INBOX_acela, _INBOX_fastapi).
+DEFAULT_INBOX_PREFIX = "_INBOX_syzygy"
 # Fetch batch default (env-tunable via BATCH_SIZE).
 DEFAULT_BATCH_SIZE = 200
 # Idle fetch timeout: a cycle that times out simply loops again (the
@@ -105,6 +112,7 @@ class ConsumerConfig:
     batch_size: int
     app_url: str
     token: str
+    inbox_prefix: str = DEFAULT_INBOX_PREFIX
 
 
 def settings_from_env(env: Optional[Mapping[str, str]] = None) -> ConsumerConfig:
@@ -147,6 +155,7 @@ def settings_from_env(env: Optional[Mapping[str, str]] = None) -> ConsumerConfig
         batch_size=batch_size,
         app_url=app_url,
         token=env.get("SYZYGY_NATS_TOKEN") or "",
+        inbox_prefix=(env.get("INBOX_PREFIX") or "").strip() or DEFAULT_INBOX_PREFIX,
     )
 
 
@@ -243,6 +252,11 @@ async def connect_with_retry(cfg: ConsumerConfig) -> Any:
                 cfg.nats_url,
                 user=cfg.nats_user or None,
                 password=cfg.nats_password or None,
+                # ACELA's ACL only lets this user subscribe its own
+                # inbox prefix; the default _INBOX is a permissions
+                # violation (nats/nats.conf, verified on staging
+                # 2026-12-22).
+                inbox_prefix=cfg.inbox_prefix.encode(),
             )
         except Exception as exc:
             # The exception text (which may name the server URL) is
@@ -257,20 +271,27 @@ async def connect_with_retry(cfg: ConsumerConfig) -> Any:
             delay = min(delay * 2, RETRY_MAX_DELAY_S)
 
 
-async def pull_subscribe_with_retry(js: Any, subject: str) -> Any:
-    """pull_subscribe on ``subject`` with the durable, retrying with backoff.
+async def pull_subscribe_with_retry(js: Any, stream: str, inbox_prefix: str) -> Any:
+    """BIND to the durable ``syzygy`` on ``stream``, retrying with backoff.
 
-    Creates the durable consumer if ACELA has not provisioned it yet and
-    binds to it if it exists (provisioned durable: ``syzygy``).
+    BIND, never pull_subscribe: ACELA's ACL forbids consumer creation and
+    any JetStream API beyond INFO/NEXT/ACK for our durable
+    (nats/nats.conf + nats/setup.sh — the durable is provisioned by
+    ACELA's setup.sh on both ACELA_BAMS_ALL and ACELA_BAMS_TEST).
+    ``pull_subscribe`` would attempt CREATE/STREAM.INFO calls that the
+    broker denies, which is what wedged the consumer on staging
+    2026-12-22.
     """
     delay = RETRY_INITIAL_DELAY_S
     while True:
         try:
-            return await js.pull_subscribe(subject, durable=DURABLE)
+            return await js.pull_subscribe_bind(
+                DURABLE, stream, inbox_prefix=f"{inbox_prefix}.".encode()
+            )
         except Exception:
             logger.warning(
-                "bam-consumer: pull_subscribe(%s) failed; retrying in %.0fs",
-                subject,
+                "bam-consumer: pull_subscribe_bind(%s) failed; retrying in %.0fs",
+                stream,
                 delay,
             )
             await asyncio.sleep(delay)
@@ -312,7 +333,7 @@ async def _run() -> None:
     http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
     try:
         js = nc.jetstream()
-        sub = await pull_subscribe_with_retry(js, cfg.subject)
+        sub = await pull_subscribe_with_retry(js, cfg.subject, cfg.inbox_prefix)
         await consume(sub, http, cfg.app_url, cfg.token, cfg.batch_size, shutdown)
     finally:
         await http.aclose()

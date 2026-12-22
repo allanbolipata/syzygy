@@ -27,6 +27,7 @@ import pytest
 import bam_consumer.consumer as consumer
 from bam_consumer.consumer import (
     DEFAULT_BATCH_SIZE,
+    DEFAULT_INBOX_PREFIX,
     DEFAULT_SUBJECT,
     DURABLE,
     FETCH_TIMEOUT_S,
@@ -155,6 +156,8 @@ def test_settings_defaults_match_the_card_contract():
     assert cfg.batch_size == DEFAULT_BATCH_SIZE == 200
     # The durable is a constant: provisioned on ACELA's bus as `syzygy`.
     assert DURABLE == "syzygy"
+    # Inbox prefix defaults to the one ACELA's ACL allows us to subscribe.
+    assert cfg.inbox_prefix == DEFAULT_INBOX_PREFIX == "_INBOX_syzygy"
     # Absent optional values stay empty (the caller treats them as
     # unset — no auth / warn-only token).
     assert cfg.nats_user == ""
@@ -341,18 +344,29 @@ def test_consume_shutdown_mid_batch_leaves_remainder_unacked():
     assert msgs[1].acks == 0
 
 
-# --- wiring: durable + subject on the real pull_subscribe -------------------
+# --- wiring: bind-only durable + ACL inbox prefix ---------------------------
 
 
-def test_pull_subscribe_uses_durable_syzygy_and_configured_subject():
+def test_pull_subscribe_binds_durable_with_acl_inbox_prefix():
+    # ACELA's ACL forbids consumer creation and default-inbox subscribes
+    # (nats/nats.conf): the wiring MUST be pull_subscribe_bind with the
+    # per-user inbox prefix, durable syzygy, stream passed positionally.
     class FakeJS:
         def __init__(self):
             self.calls = []
 
-        async def pull_subscribe(self, subject, durable=None):
-            self.calls.append({"subject": subject, "durable": durable})
+        async def pull_subscribe_bind(self, durable, stream, inbox_prefix=b""):
+            self.calls.append(
+                {"durable": durable, "stream": stream, "inbox_prefix": inbox_prefix}
+            )
             return "sub"
 
     js = FakeJS()
-    assert _run(pull_subscribe_with_retry(js, "ACELA_BAMS_ALL")) == "sub"
-    assert js.calls == [{"subject": "ACELA_BAMS_ALL", "durable": "syzygy"}]
+    assert _run(pull_subscribe_with_retry(js, "ACELA_BAMS_ALL", "_INBOX_syzygy")) == "sub"
+    assert js.calls == [
+        {
+            "durable": "syzygy",
+            "stream": "ACELA_BAMS_ALL",
+            "inbox_prefix": b"_INBOX_syzygy.",
+        }
+    ]

@@ -1083,11 +1083,14 @@ def handle_dmp_sample(
 
 # --- BAM registry live feed (ACELA_BAMS_ALL) -------------------------------
 
-# ACELA tags every bam-registry message with a schema name. IMPACT and
-# ACCESS are the values known today (identical payload vocabulary).
-# Unknown values are forward-tolerated: WARN and keep processing —
-# never reject on an unrecognized tag (DECIDED 2026-12-16).
-KNOWN_BAM_REGISTRY_SCHEMAS = ("IMPACT", "ACCESS")
+# ACELA tags every bam-registry message with a schema version. The live
+# wire value is the INTEGER 1 (BamMessage.SCHEMA in mskcc/acela
+# nats-bam-feed branch, verified 2026-12-22); the legacy strings IMPACT
+# and ACCESS (the earlier contract's key-file names) stay accepted for
+# anything already published. Unknown values are forward-tolerated: WARN
+# and keep processing — never reject on an unrecognized tag
+# (DECIDED 2026-12-16).
+KNOWN_BAM_REGISTRY_SCHEMAS = (1, "IMPACT", "ACCESS")
 
 # Top-level bam-table columns that ride into the flat record under the
 # names to_dmp_sample_kwargs already reads, so the C2 mapping applies

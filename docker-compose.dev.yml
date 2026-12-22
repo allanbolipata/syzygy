@@ -191,6 +191,9 @@ services:
       NATS_SUBJECT: ${NATS_SUBJECT:-ACELA_BAMS_TEST}
       # Fetch batch (one message = one BAM; ACELA dev-confirmed).
       BATCH_SIZE: ${BATCH_SIZE:-200}
+      # NATS inbox prefix; default _INBOX_syzygy is the only prefix
+      # ACELA's nats.conf lets this user subscribe.
+      INBOX_PREFIX: ${INBOX_PREFIX:-}
       # HOST-reachable app ingest URL (this container is not on
       # syzygy-dev — see the split-brain note above). Required: unset
       # = the consumer exits at startup.

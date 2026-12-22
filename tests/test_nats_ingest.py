@@ -818,9 +818,20 @@ def test_bam_registry_known_tombstone_stores_source_active_false(db):
     assert row.change_seq == 2
 
 
+def test_bam_registry_schema_int_one_is_known_no_warn(db, caplog):
+    # The live wire value is the INTEGER 1 (BamMessage.SCHEMA in
+    # mskcc/acela nats-bam-feed, verified 2026-12-22): known schema ->
+    # processed with NO forward-tolerance WARN.
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(db, BAM_REGISTRY, _bam_registry_message(schema=1))
+    assert result["status"] == "ok"
+    assert "unknown schema" not in caplog.text
+    assert _get_registry_row(db) is not None
+
+
 def test_bam_registry_unknown_schema_warns_and_continues(db, caplog):
-    # Accept: schema WARN — IMPACT/ACCESS today; unknown values are
-    # forward-tolerated (WARN + keep processing), never rejected.
+    # Accept: schema WARN — known values forward-tolerate; unknown ones
+    # WARN and keep processing, never reject.
     with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
         result = dispatch(
             db, BAM_REGISTRY, _bam_registry_message(schema="FUTURE_SCHEMA_X")
