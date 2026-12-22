@@ -1,0 +1,5 @@
+# bam-consumer pins — standalone service image. Kept in step with the
+# repo root requirements.txt (the app venv) so the consumer and the test
+# suite exercise the same library versions.
+nats-py==2.16.0
+httpx==0.28.1

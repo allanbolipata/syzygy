@@ -53,6 +53,12 @@ services:
       CRF_OUTPUT_DIR: /app/crf_output_dev
       # Cohort result subject (one alias, see x-cohort-result-subject).
       NATS_COHORT_RESULT_SUBJECT: *cohort_result_subject
+      # BAM-registry subject (Shape A, BAM_REGISTRY_TICKETS.md C4):
+      # dev/test stream mirroring the prod schema — matches the
+      # bam-consumer's NATS_SUBJECT default. Prod overrides to
+      # ACELA_BAMS_ALL via the host environment (the app dispatches
+      # ingest by this subject; see syzygy/database.py).
+      NATS_BAM_REGISTRY_SUBJECT: ${NATS_BAM_REGISTRY_SUBJECT:-ACELA_BAMS_TEST}
     volumes:
       - ./crf_output_dev:/app/crf_output_dev
     # Note: podman-compose concatenates list-valued keys across compose
@@ -130,6 +136,70 @@ services:
         condition: service_completed_successfully
     networks:
       - syzygy-dev
+    restart: unless-stopped
+
+  # Standalone ACELA BAM-registry consumer (Shape A —
+  # BAM_REGISTRY_TICKETS.md C4). A SEPARATE service from
+  # smile-listener: it consumes ACELA's bam-registry live feed (one
+  # message = one BAM, Java full() schema) on ACELA's JetStream bus and
+  # POSTs each message to the app's /v1/ingest/nats endpoint, acking
+  # only after a 2xx.
+  #
+  # Networks: the EXTERNAL `acela-bus` ONLY — deliberately NOT on
+  # syzygy-dev. This stack names its own broker `nats`; a dual-homed
+  # container would get round-robin DNS across two brokers (split-brain,
+  # the 2026-12-16 Shape A decision). Consequence: the app is NOT
+  # reachable at the in-network `app` DNS name here — SYZYGY_APP_URL
+  # must be a HOST-reachable address of the ingest endpoint (the dev
+  # stack publishes the in-container app on 127.0.0.1:8123; from this
+  # container that is the host-gateway address, e.g.
+  # http://host.docker.internal:8123 on Docker, or the host's
+  # bridge-gateway IP on Podman).
+  #
+  # PREREQUISITE: the external network `acela-bus` must already exist on
+  # THIS Docker/Podman host (the same container host that provides
+  # ACELA's NATS) before `up` — compose never creates external networks.
+  # Hosts without the ACELA bus should bring the stack up selectively
+  # (e.g. `up -d db nats nats-init app smile-listener`) instead.
+  #
+  # Auth is user/password (NOT cert — ACELA differs from SMILE's setup).
+  # The password lives ONLY in the host .env: every variable below
+  # interpolates ${VAR:-} (never ${VAR:?}) so `compose config` renders
+  # without secrets, and no default carries a real value.
+  #
+  # NOTE on variable names: the host .env's NATS_URL is the SMILE
+  # gateway's URL (the base compose file interpolates it for
+  # smile-listener) — a DIFFERENT broker. The consumer's NATS_URL is
+  # therefore fed from the separate host variable NATS_BAM_URL, so the
+  # two can never cross-wire.
+  bam-consumer:
+    build:
+      context: ./bam_consumer
+    image: syzygy-bam-consumer
+    command: ["python", "/app/consumer.py"]
+    environment:
+      # ACELA's JetStream server (host variable NATS_BAM_URL — NOT the
+      # SMILE gateway's NATS_URL above).
+      NATS_URL: ${NATS_BAM_URL:-}
+      # Provisioned broker user (DECIDED 2026-12-16); password
+      # host-.env-only, never committed.
+      NATS_USER: ${NATS_USER:-syzygy-dev}
+      NATS_PASSWORD: ${NATS_PASSWORD:-}
+      # Subject to consume: dev/test default; prod overrides to
+      # ACELA_BAMS_ALL via the host environment. The app dispatches on
+      # its own NATS_BAM_REGISTRY_SUBJECT, which must match.
+      NATS_SUBJECT: ${NATS_SUBJECT:-ACELA_BAMS_TEST}
+      # Fetch batch (one message = one BAM; ACELA dev-confirmed).
+      BATCH_SIZE: ${BATCH_SIZE:-200}
+      # HOST-reachable app ingest URL (this container is not on
+      # syzygy-dev — see the split-brain note above). Required: unset
+      # = the consumer exits at startup.
+      SYZYGY_APP_URL: ${SYZYGY_APP_URL:-}
+      # Same host variable as smile-listener's SYZYGY_NATS_TOKEN (the
+      # app's NATS_INGEST_TOKEN) — one secret, both consumers, no drift.
+      SYZYGY_NATS_TOKEN: ${NATS_INGEST_TOKEN:-}
+    networks:
+      - acela-bus
     restart: unless-stopped
 
   # The app's Postgres service is defined in docker-compose.yml (the
@@ -224,6 +294,11 @@ networks:
     # Pin the literal Docker network name (compose would otherwise
     # prefix it with the project name).
     name: syzygy-dev
+  # External ACELA bus network (Shape A, BAM_REGISTRY_TICKETS.md C4):
+  # the bam-consumer's ONLY network. It must exist on this host before
+  # `up` — compose declares, never creates, external networks.
+  acela-bus:
+    external: true
 
 volumes:
   db_data:

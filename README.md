@@ -42,6 +42,9 @@ Configuration comes from environment variables or a local `.env` file
     scripts/ static/ docs/ tests/  repo tools, web UI, docs, test suite (not packaged)
     listener/                       standalone smile-listener service: its own image
                                     and build context ./listener, NOT part of the package
+    bam_consumer/                   standalone ACELA BAM-registry consumer (Shape A,
+                                    C4): its own image + build context ./bam_consumer;
+                                    dev compose only, external `acela-bus` network
     requirements*.txt Dockerfile docker-compose*.yml   packaging/config at the root
 
 Run targets follow the package: `uvicorn main:app` became
@@ -272,7 +275,7 @@ override:
 | File | Services | Role |
 |------|----------|------|
 | `docker-compose.yml` | `app` (**8000**), `db` (app Postgres, not published on the host) | **Production base.** App plus its bundled Postgres — data on the host via the `PG_DATA_DIR` bind mount (named volume `db_data` when unset). Wires the app to an external Keycloak (`KEYCLOAK_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET`). |
-| `docker-compose.dev.yml` | adapts `db` (dev credentials, published on **5435**); adds `keycloak` (**8080**), `keycloak-db` (Keycloak's own Postgres, not published on the host), `nats`, `nats-init`, `smile-listener` | **Local development override.** Layered on the base: adapts the bundled `db` for dev, adds the dev-only services, and overrides the app's env with dev values. |
+| `docker-compose.dev.yml` | adapts `db` (dev credentials, published on **5435**); adds `keycloak` (**8080**), `keycloak-db` (Keycloak's own Postgres, not published on the host), `nats`, `nats-init`, `smile-listener`, and the standalone `bam-consumer` (external `acela-bus` network only — see [ACELA BAM-registry consumer](#acela-bam-registry-consumer-bam-consumer)) | **Local development override.** Layered on the base: adapts the bundled `db` for dev, adds the dev-only services, and overrides the app's env with dev values. |
 
 Both files declare the project name `syzygy`. Local development layers
 both files and pins its services to the shared `syzygy-dev` network;
@@ -500,6 +503,75 @@ above, proves the auto-pairing path and exits 0/1 with a printed
 summary. The matching integration test is `tests/test_nats_e2e.py`
 (skips only when the NATS server or the dev DB is genuinely
 unreachable).
+
+## ACELA BAM-registry consumer (`bam-consumer`)
+
+The BAM-registry live feed from ACELA (prod `ACELA_BAMS_ALL`, dev/test
+`ACELA_BAMS_TEST` — one message = one BAM, the Java `full()` JSON
+schema) is consumed by a **standalone service**, not by
+`smile-listener`: different broker (ACELA's JetStream bus, not our
+MDB_STREAM NATS), different auth (user/password, not SMILE's certs),
+different docker network. It POSTs each message to the app's
+`/v1/ingest/nats` endpoint (the same pattern `smile-listener` uses),
+acknowledging only after a 2xx; on any failure (5xx, transport error,
+undecodable body) the message is left unacked so JetStream redelivers.
+Redelivery is safe: the app's `handle_bam_registry` drops stale/equal
+`change_seq` updates (at-least-once in, idempotent).
+
+Shape A (DECIDED 2026-12-16): the service attaches to the **external
+docker network `acela-bus` ONLY** — deliberately NOT dual-homed with
+`syzygy-dev`. This stack names its own broker `nats`; a container on
+both networks would get round-robin DNS across two brokers
+(split-brain). Consequence: the app is unreachable at the in-network
+`app` DNS name — `SYZYGY_APP_URL` must be a host-reachable address of
+the ingest endpoint (the dev stack publishes the in-container app on
+`127.0.0.1:8123`; from the consumer container that is the
+host-gateway address, e.g. `http://host.docker.internal:8123` on
+Docker, or the host's bridge-gateway IP on Podman).
+
+### Prerequisites
+
+1. **The network must exist before `up`.** Compose declares `acela-bus`
+   as `external` — it never creates it. The consumer must run on the
+   SAME Docker/Podman host that provides ACELA's NATS:
+
+       # One-time, on the host running ACELA's NATS (if it does not exist yet):
+       docker network create acela-bus
+
+2. Host `.env` values (see `.env.example`):
+   - `NATS_BAM_URL` — the ACELA bus JetStream URL. This is a SEPARATE
+     variable from the SMILE gateway's `NATS_URL`: different broker.
+     Compose feeds the consumer's `NATS_URL` container env from
+     `NATS_BAM_URL`, so the two can never cross-wire.
+   - `NATS_USER` (provisioned value: `syzygy-dev`) and `NATS_PASSWORD`
+     — operator-set in the host `.env` ONLY; the password never appears
+     in compose files, commits, or logs.
+   - `SYZYGY_APP_URL` — host-reachable app ingest URL (required; unset =
+     the consumer exits at startup).
+   - The ingest token reuses `NATS_INGEST_TOKEN` above — same host
+     variable as `smile-listener`'s `SYZYGY_NATS_TOKEN` (one secret,
+     both consumers, no drift).
+   - Optional: `NATS_SUBJECT` (default `ACELA_BAMS_TEST`; prod overrides
+     to `ACELA_BAMS_ALL` via the host environment) and `BATCH_SIZE`
+     (default 200; the fetch timeout is fixed at 30s).
+   The app's own `NATS_BAM_REGISTRY_SUBJECT` must match the subject the
+   consumer subscribes to — the dev overlay already defaults the app to
+   `ACELA_BAMS_TEST` (overridable via the host environment).
+
+### Run it
+
+    # With the external network in place and the .env filled in:
+    podman compose -f docker-compose.yml -f docker-compose.dev.yml up -d bam-consumer
+
+Hosts WITHOUT the ACELA bus: do not create a dummy network — bring the
+rest of the stack up selectively instead (the quickstart above already
+does: `up -d db nats nats-init app smile-listener`). A bare `up -d`
+fails on the missing external network.
+
+The durable is `syzygy` on the ACELA stream (provisioned by ACELA).
+`bam_consumer/` is its own image (nats-py + httpx only — no Django);
+its unit tests are in `tests/test_bam_consumer.py` with a faked nats
+client and app HTTP (no broker needed).
 
 ## API
 
