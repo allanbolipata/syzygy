@@ -890,3 +890,125 @@ def test_bam_registry_partial_message_never_clears_stored(db):
     # not P-<digits>, so only the stored value survives.
     assert row.patient__dmp == "P-00ACEL04"
     assert row.anon_id == "acel04t01im6"     # not cleared
+
+
+# ---------------------------------------------------------------------------
+# Poison-pill guard (issue #52): samples.gene_panel is NOT NULL, so a NEW
+# row whose record does not resolve to a gene panel would raise
+# IntegrityError -> 500 -> the durable consumer (bam-consumer /
+# smile-listener) never acks and JetStream redelivers the same message
+# forever — ONE bad row wedging the stream. The guard skips + acks
+# (status "skipped" -> router 200; only "error" 422s). A non-empty
+# cmo_assay passes through VERBATIM as the panel and must still CREATE —
+# the guard fires only when cmo_assay is absent/empty AND assay is
+# absent/empty/not in ASSAY_MAPPING. Synthetic PHI-safe ids only.
+# ---------------------------------------------------------------------------
+
+def _poison_record(**overrides):
+    """A DMP record with NO assay keys at all (unresolvable gene panel)."""
+    record = {
+        "sample": "P-9900520-T01-IM6",
+        "type": "T",
+        "patient": {"cmo": "DMPAT52", "dmp": "P-9900520"},
+        "coverage": 1,
+    }
+    record.update(overrides)
+    return record
+
+
+def _get_poison_row(db, sample_id="P-9900520-T01-IM6"):
+    return db.scalar(select(Sample).where(Sample.primary_id == sample_id))
+
+
+def test_dmp_unresolvable_gene_panel_skipped(db, caplog):
+    # Accept 1: a new-row message with NO assay keys at all -> status
+    # "skipped", NO row created, and the WARN names the sample_id.
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(db, DMP_SAMPLE, _poison_record())
+    assert result["status"] == "skipped"
+    assert result["summary"]["sample_id"] == "P-9900520-T01-IM6"
+    assert result["summary"]["action"] == "skipped_unresolvable_gene_panel"
+    assert "gene panel" in result["detail"]
+    assert _get_poison_row(db) is None
+    assert db.scalar(select(Sample).limit(1)) is None
+    assert "P-9900520-T01-IM6" in caplog.text
+
+
+def test_router_unresolvable_gene_panel_is_200_not_422(monkeypatch, db):
+    # Accept 1 (HTTP level): "skipped" is NOT "error" — the router returns
+    # the 200 body so the consumer acks; only status "error" 422s (which
+    # would keep the redelivery loop alive).
+    monkeypatch.setattr(database.settings, "nats_ingest_token", "secret")
+    body = NatsIngestIn(subject=DMP_SAMPLE, payload=_poison_record())
+    result = ingest_nats(body, db, x_nats_token="secret")
+    assert result["status"] == "skipped"
+    assert result["subject"] == DMP_SAMPLE
+    assert db.scalar(select(Sample).limit(1)) is None
+
+
+def test_dmp_unknown_assay_without_cmo_assay_skipped(db, caplog):
+    # Accept 2: assay not in ASSAY_MAPPING and no cmo_assay -> same skip.
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(
+            db, DMP_SAMPLE,
+            _poison_record(
+                sample="P-9900521-T01-X", assay="NOT-A-REAL-PANEL-9000"
+            ),
+        )
+    assert result["status"] == "skipped"
+    assert result["summary"]["action"] == "skipped_unresolvable_gene_panel"
+    assert _get_poison_row(db, "P-9900521-T01-X") is None
+    # The WARN names the raw (non-PHI) assay value.
+    assert "NOT-A-REAL-PANEL-9000" in caplog.text
+    # An explicitly EMPTY cmo_assay + EMPTY assay is unresolvable too.
+    result = dispatch(
+        db, DMP_SAMPLE,
+        _poison_record(sample="P-9900524-T01-X", cmo_assay="", assay=""),
+    )
+    assert result["status"] == "skipped"
+    assert _get_poison_row(db, "P-9900524-T01-X") is None
+
+
+def test_dmp_unknown_cmo_assay_passes_through_and_creates(db):
+    # Accept 3 (regression guard against the wrong premise): an unknown
+    # but NON-EMPTY cmo_assay resolves VERBATIM as the panel — the row is
+    # created; the poison-pill guard must not fire on it.
+    rec = _dmp_record(sample="P-9900522-T01-X", cmo_assay="NOT-A-REAL-PANEL-9000")
+    del rec["assay"]
+    result = dispatch(db, DMP_SAMPLE, rec)
+    assert result["status"] == "ok"
+    assert result["summary"]["action"] == "created"
+    row = _get_poison_row(db, "P-9900522-T01-X")
+    assert row is not None
+    assert row.gene_panel == "NOT-A-REAL-PANEL-9000"
+    assert row.bait_set == "NOT-A-REAL-PANEL-9000"
+
+
+def test_dmp_existing_row_partial_without_assay_keys_updates(db):
+    # Accept 4: the guard is create-path only — an existing row's partial
+    # update without assay keys still updates (no-clobber intact).
+    dispatch(db, DMP_SAMPLE, _dmp_record())
+    result = dispatch(
+        db, DMP_SAMPLE, {"sample": "P-7700123-T01-IM6", "coverage": 99}
+    )
+    assert result["status"] == "ok"
+    assert result["summary"]["action"] == "updated"
+    row = _get_dmp_row(db)
+    assert row.additional_metadata["coverage"] == 99
+    assert row.gene_panel == "IMPACT468"
+
+
+def test_bam_registry_unresolvable_gene_panel_skipped(db, caplog):
+    # Accept 5: handle_bam_registry delegates to handle_dmp_sample, so the
+    # guard covers the bam-registry subject too — an active=true message
+    # whose metadata carries no assay keys skips (acked), never 500-loops.
+    msg = _bam_registry_message(bam_id=900777, change_seq=1)
+    msg["metadata"] = {"sample": "P-9900523-T01-IM6", "type": "T", "coverage": 5}
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(db, BAM_REGISTRY, msg)
+    assert result["status"] == "skipped"
+    assert result["summary"]["action"] == "skipped_unresolvable_gene_panel"
+    assert result["summary"]["sample_id"] == "P-9900523-T01-IM6"
+    assert _get_registry_row(db, "P-9900523-T01-IM6") is None
+    assert db.scalar(select(Sample).limit(1)) is None
+    assert "P-9900523-T01-IM6" in caplog.text
