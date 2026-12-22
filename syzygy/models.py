@@ -63,6 +63,21 @@ class Sample(Base):
     # samples default to False (placeholder until the DMP payload carries
     # consent); None for LIMS/IGO samples.
     consent: Mapped[Optional[bool]] = mapped_column(sa.Boolean, nullable=True)
+    # BAM registry (ACELA_BAMS_ALL live feed, BAM_REGISTRY_TICKETS.md C1):
+    # the ACELA ``active`` flag. NULL = legacy/active (the column
+    # postdates the rows); False = source deletion — keep the row, but
+    # never pair it (excluded from new-pairing candidates; existing
+    # pairings untouched — mirrors ``redacted`` semantics). The exclusion
+    # shipped with ticket C5: candidate queries + bulk sweeps skip
+    # ``source_active == False``, and an explicit trigger on such a
+    # sample is a 400. This supersedes the 2026-11-20 store-only
+    # decision for ``active``.
+    source_active: Mapped[Optional[bool]] = mapped_column(sa.Boolean, nullable=True)
+    # BAM registry: the ACELA monotonic change counter — the per-row
+    # compare-and-skip write guard (stored value present AND incoming
+    # <= stored -> skip the write; missing stored -> accept). Backfilled
+    # rows must be stamped or the guard is blind on them.
+    change_seq: Mapped[Optional[int]] = mapped_column(sa.BigInteger, nullable=True)
     request_id: Mapped[Optional[str]] = mapped_column(sa.String(255), nullable=True, index=True)
     sample_type: Mapped[str] = mapped_column(sa.String(255))
     gene_panel: Mapped[str] = mapped_column(sa.String(255))

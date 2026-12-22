@@ -176,6 +176,46 @@ def test_column_mapped_keys_not_duplicated_into_metadata():
         assert key not in extra, f"column-mapped key {key!r} leaked into additional_metadata"
 
 
+# ---------------------------------------------------------------------------
+# BAM registry (BAM_REGISTRY_TICKETS.md C2): change_seq / active / bam_id
+# ride the envelope metadata next to consent. Synthetic values only.
+# ---------------------------------------------------------------------------
+
+def test_bam_registry_change_seq_and_active_map_to_columns():
+    # change_seq -> change_seq column (the write-guard counter), active ->
+    # source_active column (False = source deletion, keep but never pair);
+    # bam_id is NOT column-mapped — it stays verbatim in additional_metadata.
+    kw = to_dmp_sample_kwargs(
+        "P-0001234-N01-IM6", _meta(change_seq=42, active=True, bam_id=9001)
+    )
+    assert kw["change_seq"] == 42
+    assert kw["source_active"] is True
+    assert kw["additional_metadata"]["bam_id"] == 9001
+    # active=False (source deletion) lands verbatim on the column.
+    kw0 = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta(change_seq=7, active=False))
+    assert kw0["source_active"] is False
+    assert kw0["change_seq"] == 7
+    # Absent keys: columns stay None — legacy/active semantics. The
+    # caller's None rule skips them on update; creation leaves NULL,
+    # never False.
+    kw2 = to_dmp_sample_kwargs("P-0001234-N01-IM6", _meta())
+    assert kw2["change_seq"] is None
+    assert kw2["source_active"] is None
+
+
+def test_bam_registry_keys_metadata_split():
+    # change_seq/active are column-mapped (EXCLUDED_DMP_KEYS) so they do
+    # NOT leak into additional_metadata; bam_id is not column-mapped and
+    # MUST stay there (same treatment as file_type/file_group/path_dms).
+    kw = to_dmp_sample_kwargs(
+        "P-0001234-N01-IM6", _meta(change_seq=42, active=True, bam_id=9001)
+    )
+    extra = kw["additional_metadata"]
+    assert "change_seq" not in extra
+    assert "active" not in extra
+    assert extra["bam_id"] == 9001
+
+
 def test_gene_panel_fallback_to_assay_mapping():
     meta = _meta()
     del meta["cmo_assay"]

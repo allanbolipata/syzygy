@@ -23,7 +23,11 @@ from syzygy.bait_sets import (
     consent_gate_condition,
     resolve_bait_set_logic,
 )
-from syzygy.pairing_strategies import get_pairing_strategy, strategies
+from syzygy.pairing_strategies import (
+    get_pairing_strategy,
+    source_active_pairable,
+    strategies,
+)
 from syzygy.schemas import TumorOrNormal
 
 
@@ -158,17 +162,43 @@ def resolve_filter_logic(db: Session, pairing_logic: Optional[str]) -> Optional[
 
 
 def is_pairable(sample: Optional[Sample]) -> bool:
-    """The single redaction chokepoint (spec R1, REDACTION_TICKETS.md).
+    """The single pairing-exclusion chokepoint (spec R1, REDACTION_TICKETS.md;
+    C5, BAM_REGISTRY_TICKETS.md).
 
-    A sample is pairable iff it is not redacted. Redacted samples are
-    excluded from all automatic pairing — every strategy's candidate
-    query and the bulk pairing sweeps filter them out in SQL — and
-    explicit pairing triggers on them raise 400 (``trigger_pairing``).
-    Redaction never retires existing pairings (pairing history is
-    immutable); ``_create_pairing`` and the strategy ``select_*``
-    methods never see a redacted sample through any of these paths.
+    A sample is pairable iff it is not redacted and not inactive at the
+    source. Redacted samples and samples whose BAM-registry row is
+    ``source_active == False`` (a source deletion; NULL = legacy/active,
+    so pairable) are excluded from all automatic pairing — every
+    strategy's candidate query and the bulk pairing sweeps filter them
+    out in SQL — and explicit pairing triggers on them raise 400
+    (``trigger_pairing``). Neither flag ever retires existing pairings
+    (pairing history is immutable); ``_create_pairing`` and the strategy
+    ``select_*`` methods never see an excluded sample through any of
+    these paths.
     """
-    return sample is not None and not sample.redacted
+    if sample is None:
+        return False
+    if sample.redacted:
+        return False
+    # C5 (BAM_REGISTRY_TICKETS.md): ``source_active == False`` marks a
+    # source deletion — the row is kept but never pairs. NULL = legacy
+    # (the column postdates the rows) and True stay pairable. This
+    # supersedes the 2026-11-20 store-only decision for ``active``.
+    return sample.source_active is not False
+
+
+def _not_pairable_detail(role: str, sample: Sample) -> str:
+    """The 400 detail for an explicit trigger on a non-pairable sample.
+
+    Redaction is reported first (the local flag, spec R1); a sample that
+    is only source-inactive gets the C5 message pointing at the source.
+    """
+    if sample.redacted:
+        return f"{role} sample is redacted: un-redact it to pair"
+    return (
+        f"{role} sample is inactive in the source (deleted): "
+        "restore it at the source to pair"
+    )
 
 
 def _get_latest_pairings(
@@ -397,10 +427,11 @@ def _trigger_multi_pair(
             raise HTTPException(status_code=404, detail="Normal sample not found")
         # Spec R1 (REDACTION_TICKETS.md): an explicit pin of a redacted
         # normal is a 400 — redacted samples are never (re-)paired.
+        # C5 (BAM_REGISTRY_TICKETS.md): a source-inactive pin is a 400 too.
         if not is_pairable(normal):
             raise HTTPException(
                 status_code=400,
-                detail="Normal sample is redacted: un-redact it to pair",
+                detail=_not_pairable_detail("Normal", normal),
             )
         reasons = strategy.mismatch_reasons(tumor, normal, db)
         if strict and reasons:
@@ -510,16 +541,18 @@ def trigger_pairing(
     if pairing_logic is None:
         return None
     # Spec R1 (REDACTION_TICKETS.md): a redacted tumor can never be
-    # (re-)paired. Explicit triggers (manual / pinned) are a 400;
-    # automatic triggers skip it (None) — the bulk pairing sweeps
-    # already exclude redacted tumors in SQL, so this only guards a
-    # redaction that lands mid-pass (never kills the pass).
+    # (re-)paired. C5 (BAM_REGISTRY_TICKETS.md): a source-inactive
+    # tumor (``source_active == False``, a source deletion) likewise.
+    # Explicit triggers (manual / pinned) are a 400; automatic triggers
+    # skip it (None) — the bulk pairing sweeps already exclude them in
+    # SQL, so this only guards a flag that lands mid-pass (never kills
+    # the pass).
     if not is_pairable(tumor):
         if trigger_type == "automatic":
             return None
         raise HTTPException(
             status_code=400,
-            detail="Tumor sample is redacted: un-redact it to pair",
+            detail=_not_pairable_detail("Tumor", tumor),
         )
 
     strategy = get_pairing_strategy(pairing_logic)
@@ -537,10 +570,11 @@ def trigger_pairing(
             raise HTTPException(status_code=404, detail="Normal sample not found")
         # Spec R1 (REDACTION_TICKETS.md): an explicit pin of a redacted
         # normal is a 400 — redacted samples are never (re-)paired.
+        # C5 (BAM_REGISTRY_TICKETS.md): a source-inactive pin is a 400 too.
         if not is_pairable(normal):
             raise HTTPException(
                 status_code=400,
-                detail="Normal sample is redacted: un-redact it to pair",
+                detail=_not_pairable_detail("Normal", normal),
             )
         reasons = strategy.mismatch_reasons(tumor, normal, db)
         if strict and reasons:
@@ -740,7 +774,10 @@ def trigger_pairing_for_unpaired_tumors(
             # Spec R1 (REDACTION_TICKETS.md): redacted tumors are never
             # auto-paired — the backfill sweep skips them entirely (not
             # counted in the summary).
+            # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors (source
+            # deletions) are skipped the same way.
             Sample.redacted.is_(False),
+            source_active_pairable(),
         )
     ).all()
 
@@ -902,7 +939,10 @@ def _run_bulk_pair_pass(
             # Spec R1 (REDACTION_TICKETS.md): redacted tumors are never
             # auto-paired — the bulk pass skips them entirely (not
             # counted in the summary).
+            # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors (source
+            # deletions) are skipped the same way.
             Sample.redacted.is_(False),
+            source_active_pairable(),
         )
     ).all()
 
@@ -998,7 +1038,10 @@ def _run_bulk_pair_pass(
                     Sample.created_date >= started_at,
                     # Spec R1 (REDACTION_TICKETS.md): redacted tumors are
                     # never auto-paired.
+                    # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors
+                    # (source deletions) are skipped the same way.
                     Sample.redacted.is_(False),
+                    source_active_pairable(),
                 )
             ).all()
             if t.id not in main_ids
@@ -1024,7 +1067,10 @@ def _run_bulk_pair_pass(
                 # Spec R1 (REDACTION_TICKETS.md): redacted tumors are
                 # never auto-paired — they are not follow-up stragglers
                 # (a follow-up pass would skip them too).
+                # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors
+                # (source deletions) are not stragglers either.
                 Sample.redacted.is_(False),
+                source_active_pairable(),
                 ~exists(
                     select(PairingTable.id).where(
                         PairingTable.tumor_id == Sample.id,
@@ -1233,7 +1279,10 @@ def _logic_tumor_scope(db: Session, logic: PairingLogic) -> list[Sample]:
             Sample.tumor_or_normal == TumorOrNormal.TUMOR.value,
             # Spec R1 (REDACTION_TICKETS.md): redacted tumors are never
             # auto-paired — the dry-run scope matches the backfill.
+            # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors are
+            # excluded from the scope the same way.
             Sample.redacted.is_(False),
+            source_active_pairable(),
         )
     else:
         names = _logic_bait_set_names(db, logic)
@@ -1245,7 +1294,10 @@ def _logic_tumor_scope(db: Session, logic: PairingLogic) -> list[Sample]:
             func.lower(Sample.bait_set).in_(names),
             # Spec R1 (REDACTION_TICKETS.md): redacted tumors are never
             # auto-paired — the dry-run scope matches the backfill.
+            # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors are
+            # excluded from the scope the same way.
             Sample.redacted.is_(False),
+            source_active_pairable(),
         )
     return list(db.scalars(stmt).all())
 

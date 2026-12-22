@@ -323,6 +323,14 @@ def test_validate_missing_crf_full_writes(db, tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# Root (uid 0) bypasses POSIX permission checks (CAP_DAC_OVERRIDE), so a
+# 0o555 directory does NOT make mkstemp fail — the test's premise is false
+# under root (verify-worker sandbox). Skip there so it does not false-RED;
+# the write-failure path is still exercised when run as a normal user.
+@pytest.mark.skipif(
+    os.geteuid() == 0,
+    reason="root bypasses POSIX write perms (CAP_DAC_OVERRIDE); chmod 0o555 cannot block mkstemp",
+)
 def test_validate_crf_write_failure_raises_no_pass_report_no_outbox(db, tmp_path, monkeypatch):
     ro_dir = tmp_path / "crf"
     ro_dir.mkdir()

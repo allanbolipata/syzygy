@@ -304,6 +304,19 @@ def _key_condition(column, value):
     return func.lower(column) == str(value).lower()
 
 
+def source_active_pairable():
+    """SQL predicate for the C5 pairing exclusion (BAM_REGISTRY_TICKETS.md).
+
+    A row is pairable by source activity when ``source_active`` is NULL
+    (legacy rows — the BAM-registry column postdates them) or True.
+    ``False`` marks a source deletion: the row is kept but never pairs,
+    mirroring the ``redacted`` exclusion (spec R1) in every candidate
+    query and bulk sweep. This supersedes the 2026-11-20 store-only
+    decision for ``active`` (DMP_ACELA_ENVELOPE_TICKETS.md).
+    """
+    return or_(Sample.source_active.is_(None), Sample.source_active.is_(True))
+
+
 class PairingStrategy(Protocol):
     # Whether the strategy offers a pooled-normal tier (argos does).
     HAS_POOLED_TIER: bool
@@ -446,11 +459,18 @@ class DefaultPairingStrategy:
         # the reason that marks them as non-matching so they are never
         # auto-selected and the UI can badge them. Redaction never retires
         # existing pairings — this only governs new candidate matching.
+        # C5 (BAM_REGISTRY_TICKETS.md): a source-inactive counterpart
+        # (``source_active == False``, a source deletion) is excluded the
+        # same way — listed, flagged, never auto-selected.
         reasons: List[str] = []
         if normal.redacted:
             reasons.append("normal redacted")
+        elif normal.source_active is False:
+            reasons.append("normal inactive in the source")
         if tumor.redacted:
             reasons.append("tumor redacted")
+        elif tumor.source_active is False:
+            reasons.append("tumor inactive in the source")
         return reasons
 
     def _base_mismatch_reasons(self, tumor: Sample, normal: Sample) -> List[str]:
@@ -486,9 +506,13 @@ class DefaultPairingStrategy:
     ):
         # Spec R1 (REDACTION_TICKETS.md): redacted normals are never
         # auto-selected — the cascade's candidate scope excludes them.
+        # C5 (BAM_REGISTRY_TICKETS.md): source-inactive normals
+        # (``source_active == False``, a source deletion) are excluded the
+        # same way; NULL = legacy/active, still pairable.
         conds = [
             Sample.tumor_or_normal == TumorOrNormal.NORMAL.value,
             Sample.redacted.is_(False),
+            source_active_pairable(),
         ]
         conds.extend(
             _key_condition(getattr(Sample, key), getattr(tumor, key))
@@ -599,9 +623,11 @@ class DefaultPairingStrategy:
     ) -> List[Sample]:
         # Spec R1 (REDACTION_TICKETS.md): redacted tumors are never
         # auto-paired — the normal-side scope excludes them.
+        # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors likewise.
         conds = [
             Sample.tumor_or_normal == TumorOrNormal.TUMOR.value,
             Sample.redacted.is_(False),
+            source_active_pairable(),
         ]
         conds.extend(
             _key_condition(getattr(Sample, key), getattr(normal, key))
@@ -1022,6 +1048,9 @@ class ArgosPairingStrategy(DefaultPairingStrategy):
         # the candidate-listing path (``candidate_scope``) passes True so a
         # redacted pooled normal still shows up, flagged (spec R1: redacted
         # candidates are listed, not hidden).
+        # C5 (BAM_REGISTRY_TICKETS.md): the automatic path also excludes
+        # source-inactive normals (``source_active == False``); the listing
+        # path keeps them, flagged (same as redacted).
         conds = [
             Sample.tumor_or_normal == TumorOrNormal.NORMAL.value,
             func.lower(Sample.sample_type).in_(self._pooled_types()),
@@ -1030,6 +1059,7 @@ class ArgosPairingStrategy(DefaultPairingStrategy):
         ]
         if not include_redacted:
             conds.append(Sample.redacted.is_(False))
+            conds.append(source_active_pairable())
         return select(Sample).where(*conds)
 
     def select_matching_tumors(
@@ -1292,6 +1322,9 @@ class TempoPairingStrategy(DefaultPairingStrategy):
                 # Spec R1 (REDACTION_TICKETS.md): redacted normals are
                 # never auto-selected.
                 Sample.redacted.is_(False),
+                # C5 (BAM_REGISTRY_TICKETS.md): source-inactive normals
+                # (source deletions) are never auto-selected either.
+                source_active_pairable(),
             )
         ).all()
         picked, tier_notes = self._select_in_candidates(
@@ -1314,6 +1347,9 @@ class TempoPairingStrategy(DefaultPairingStrategy):
                 # Spec R1 (REDACTION_TICKETS.md): redacted tumors are
                 # never auto-paired.
                 Sample.redacted.is_(False),
+                # C5 (BAM_REGISTRY_TICKETS.md): source-inactive tumors
+                # (source deletions) are never auto-paired either.
+                source_active_pairable(),
             )
         ).all()
         return [t for t in tumors if not self._soft_reasons(t, normal)]
@@ -1563,16 +1599,20 @@ class DmpPairingStrategy(DefaultPairingStrategy):
         if not self._is_dmp(tumor) or tumor.tumor_or_normal != TumorOrNormal.TUMOR.value:
             return []
         # Spec R1 (REDACTION_TICKETS.md): a redacted tumor is never
-        # auto-paired — its row set is empty.
-        if tumor.redacted:
+        # auto-paired — its row set is empty. C5
+        # (BAM_REGISTRY_TICKETS.md): a source-inactive tumor likewise.
+        if tumor.redacted or tumor.source_active is False:
             return []
         keys = self.pairing_keys(tumor)
         if not keys["patient"]:
             return []
-        # Redacted normals are never auto-paired (spec R1) — a tumor
-        # whose only tier-1 normals are redacted falls through to the
-        # tier-2 rescue.
-        tier1 = [n for n in self._tier1_normals(db, tumor) if not n.redacted]
+        # Redacted normals are never auto-paired (spec R1), and neither
+        # are source-inactive ones (C5) — a tumor whose only tier-1
+        # normals are excluded falls through to the tier-2 rescue.
+        tier1 = [
+            n for n in self._tier1_normals(db, tumor)
+            if not n.redacted and n.source_active is not False
+        ]
         if tier1:
             return tier1
         if not keys["ver"]:
@@ -1582,13 +1622,18 @@ class DmpPairingStrategy(DefaultPairingStrategy):
                 db, TumorOrNormal.NORMAL.value, keys["patient"],
                 ver=keys["ver"],
             )
-            return [n for n in normals if not n.redacted]
+            return [
+                n for n in normals
+                if not n.redacted and n.source_active is not False
+            ]
         candidates = self._same_patient_dmp(
             db, TumorOrNormal.NORMAL.value, keys["patient"]
         )
         return [
             n for n in candidates
-            if self.pairing_keys(n)["ver"] == keys["ver"] and not n.redacted
+            if self.pairing_keys(n)["ver"] == keys["ver"]
+            and not n.redacted
+            and n.source_active is not False
         ]
 
     def select_latest_normal(
@@ -1732,17 +1777,19 @@ class DmpPairingStrategy(DefaultPairingStrategy):
         if not self._is_dmp(normal) or normal.tumor_or_normal != TumorOrNormal.NORMAL.value:
             return []
         # Spec R1 (REDACTION_TICKETS.md): a redacted normal is never
-        # auto-paired — its tumor scope is empty.
-        if normal.redacted:
+        # auto-paired — its tumor scope is empty. C5
+        # (BAM_REGISTRY_TICKETS.md): a source-inactive normal likewise.
+        if normal.redacted or normal.source_active is False:
             return []
         keys = self.pairing_keys(normal)
         if not keys["patient"]:
             return []
-        # Redacted tumors are never auto-paired (spec R1).
+        # Redacted tumors are never auto-paired (spec R1), and neither
+        # are source-inactive ones (C5).
         return [
             t
             for t in self._same_patient_dmp(db, TumorOrNormal.TUMOR.value, keys["patient"])
-            if not t.redacted
+            if not t.redacted and t.source_active is not False
         ]
 
     # -- candidate view (Sample Pairing UI) ------------------------------------

@@ -431,8 +431,9 @@ def _reverse_import(
 
     Rows that cannot be reversed are skipped with a reason: nothing
     was created (dry run / FAIL), the pairing has since been replaced,
-    the tumor is missing or redacted, the strategy re-selects the very
-    normal the import pinned, or the logic is a fan-out (multi-pair)
+    the tumor is missing, redacted, or inactive in the source, the
+    strategy re-selects the very normal the import pinned, or the logic
+    is a fan-out (multi-pair)
     strategy whose cascade cannot be expressed as one linked
     compensating event per pair. If no row reverses, 409.
     """
@@ -484,7 +485,10 @@ def _reverse_import(
             continue
         tumor = db.get(Sample, pairing.tumor_id)
         if not is_pairable(tumor):
-            skipped.append(f"row {i}: the tumor sample is missing or redacted")
+            skipped.append(
+                f"row {i}: the tumor sample is missing, redacted, or "
+                "inactive in the source"
+            )
             continue
         new_row = trigger_pairing(
             db, tumor, logic, "manual", actor=current_user, reverse_of=event.id

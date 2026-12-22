@@ -68,7 +68,7 @@ def db(pg_engine):
 def test_settings_defaults(monkeypatch):
     for var in ("NATS_INGEST_TOKEN", "NATS_NEW_REQUEST_SUBJECT",
                 "NATS_REQUEST_UPDATE_SUBJECT", "NATS_SAMPLE_UPDATE_SUBJECT",
-                "NATS_DMP_SAMPLE_SUBJECT"):
+                "NATS_DMP_SAMPLE_SUBJECT", "NATS_BAM_REGISTRY_SUBJECT"):
         monkeypatch.delenv(var, raising=False)
     s = Settings(_env_file=None)
     assert s.nats_ingest_token == ""
@@ -76,6 +76,11 @@ def test_settings_defaults(monkeypatch):
     assert s.nats_request_update_subject == REQUEST_UPDATE
     assert s.nats_sample_update_subject == SAMPLE_UPDATE
     assert s.nats_dmp_sample_subject == DMP_SAMPLE
+    # BAM registry live feed (BAM_REGISTRY_TICKETS.md C3): prod subject
+    # ACELA_BAMS_ALL; dev overrides with NATS_BAM_REGISTRY_SUBJECT.
+    assert s.nats_bam_registry_subject == "ACELA_BAMS_ALL"
+    monkeypatch.setenv("NATS_BAM_REGISTRY_SUBJECT", "ACELA_BAMS_TEST")
+    assert Settings(_env_file=None).nats_bam_registry_subject == "ACELA_BAMS_TEST"
 
 
 def test_dispatch_routes_each_production_subject(db, caplog):
@@ -182,6 +187,72 @@ def test_dmp_consent_absent_defaults_false_and_never_resets(db):
     assert _get_dmp_row(db).consent is True
     dispatch(db, DMP_SAMPLE, {"sample": "P-7700123-T01-IM6", "coverage": 42})
     assert _get_dmp_row(db).consent is True
+
+
+def test_dmp_bam_registry_fields_stored(db):
+    # BAM_REGISTRY_TICKETS.md C2: change_seq/bam_id/active ride the
+    # envelope metadata (same injection pattern as consent); the single
+    # translator point maps change_seq + active onto their columns and
+    # bam_id stays verbatim in additional_metadata.
+    result = dispatch(
+        db, DMP_SAMPLE, _dmp_record(change_seq=101, active=True, bam_id=555001)
+    )
+    assert result["status"] == "ok"
+    row = _get_dmp_row(db)
+    assert row.change_seq == 101
+    assert row.source_active is True
+    assert row.additional_metadata["bam_id"] == 555001
+    # A later re-send with a newer change_seq and active=false (source
+    # deletion tombstone — keep the row, never pair) updates both.
+    result = dispatch(db, DMP_SAMPLE, _dmp_record(change_seq=102, active=False))
+    assert result["status"] == "ok"
+    row = _get_dmp_row(db)
+    assert row.change_seq == 102
+    assert row.source_active is False
+
+
+def test_dmp_bam_registry_partial_never_clears_stored(db):
+    # A partial re-send without the keys must not clear the stored
+    # change_seq / source_active (source-absent guard, like consent) —
+    # otherwise the live compare-and-skip guard goes blind on the row.
+    dispatch(
+        db, DMP_SAMPLE, _dmp_record(change_seq=101, active=False, bam_id=555001)
+    )
+    result = dispatch(db, DMP_SAMPLE, {"sample": "P-7700123-T01-IM6", "coverage": 42})
+    assert result["status"] == "ok"
+    row = _get_dmp_row(db)
+    assert row.change_seq == 101        # not cleared
+    assert row.source_active is False   # tombstone survives
+    assert row.additional_metadata["bam_id"] == 555001  # metadata preserved
+    assert row.additional_metadata["coverage"] == 42    # updated
+
+
+def test_dmp_bam_registry_envelope_carries_fields(db):
+    # The backfill export SQL injects change_seq/bam_id/active into the
+    # envelope metadata; the handler flattens and stores them through
+    # the same translator point as flat records.
+    result = dispatch(db, DMP_SAMPLE, {
+        "path": "/dmp/mirror/impact468/I/T/dev.bam",
+        "metadata": {
+            "sample": "P-00ACEL03-T01-IM6",
+            "type": "T",
+            "assay": "IM6",
+            "patient": {"cmo": "ACEL03", "dmp": "P-00ACEL03"},
+            "cmo_assay": "IMPACT468",
+            "change_seq": 77,
+            "bam_id": 424242,
+            "active": True,
+        },
+        "pathChecks": {"mirror": {"status": "OK", "size_bytes": 1, "checked_at": "t"}},
+    })
+    assert result["status"] == "ok"
+    sample = db.scalar(
+        select(Sample).where(Sample.primary_id == "P-00ACEL03-T01-IM6")
+    )
+    assert sample is not None
+    assert sample.change_seq == 77
+    assert sample.source_active is True
+    assert sample.additional_metadata["bam_id"] == 424242
 
 
 def test_dmp_partial_record_no_clobber(db):
@@ -569,3 +640,253 @@ def test_live_nats_round_trip():
 
     data = asyncio.run(run())
     assert json.loads(data) == json.loads(original)
+
+
+# ---------------------------------------------------------------------------
+# BAM registry live feed (BAM_REGISTRY_TICKETS.md C3): messages on the
+# ACELA_BAMS_ALL subject — flat top-level bam-table columns (ACELA Java
+# full() contract) plus a metadata object in the dmp-sample envelope
+# vocabulary. Synthetic patient ids only (PHI rule).
+# ---------------------------------------------------------------------------
+
+BAM_REGISTRY = "ACELA_BAMS_ALL"
+
+
+def _bam_registry_message(**overrides):
+    """One synthetic ACELA bam-registry message (Java ``full()`` shape)."""
+    msg = {
+        "schema": "IMPACT",
+        "bam_id": 900123,
+        "change_seq": 100,
+        "visible": True,
+        "active": True,
+        "consent": True,
+        "dmp_id": "P-00ACEL04",
+        "anon_id": "acel04t01im6",
+        "cmo_id": "ACEL04",
+        "file_type": "BAM",
+        "file_group": "ACELA_MIRROR",
+        "path_mirror": "/dmp/mirror/impact468/I/T/acel04t01im6.bam",
+        "path_dms": "/dms/archive/acel04t01im6.bam",
+        "mirror_status": "OK",
+        "metadata": {
+            "sample": "P-00ACEL04-T01-IM6",
+            "type": "T",
+            "assay": "IM6",
+            "cmo_assay": "IMPACT468",
+            "coverage": 512,
+            "project_name": "poolB",
+        },
+    }
+    msg.update(overrides)
+    return msg
+
+
+def _get_registry_row(db, sample_id="P-00ACEL04-T01-IM6"):
+    return db.scalar(select(Sample).where(Sample.primary_id == sample_id))
+
+
+def test_bam_registry_dispatch_routes_message(db):
+    # A bam-registry message on ACELA_BAMS_ALL routes to the registry
+    # handler (an unrouted subject would report 'unknown subject').
+    result = dispatch(db, BAM_REGISTRY, _bam_registry_message())
+    assert result["status"] == "ok"
+    assert result["summary"]["action"] == "created"
+    assert result["summary"]["bam_id"] == 900123
+    assert result["summary"]["change_seq"] == 100
+
+
+def test_bam_registry_full_message_maps_fields(db):
+    # Accept: field mapping via synthetic fixture — every mapped column
+    # lands where the ticket's field-mapping table says it should.
+    result = dispatch(db, BAM_REGISTRY, _bam_registry_message())
+    assert result["status"] == "ok"
+    row = _get_registry_row(db)
+    assert row is not None
+    assert row.sample_type == "DMP"
+    assert row.tumor_or_normal == "TUMOR"
+    # Top-level identity columns -> patient__dmp / patient__cmo / anon_id
+    # (the handler presents dmp_id/cmo_id in the translator's patient
+    # vocabulary — "accept both" shapes).
+    assert row.patient__dmp == "P-00ACEL04"
+    assert row.patient__cmo == "C-ACEL04"
+    assert row.anon_id == "acel04t01im6"
+    assert row.consent is True
+    # Registry columns (alembic 0009).
+    assert row.change_seq == 100
+    assert row.source_active is True
+    # Assay vocabulary unchanged from the dmp-sample path.
+    assert row.gene_panel == "IMPACT468"
+    assert row.bait_set == "IMPACT468"
+    # file_group stays the provenance tag; ACELA's rides in metadata.
+    assert row.file_group == "DMP BAMs"
+    meta = row.additional_metadata
+    assert meta["bam_path"] == "/dmp/mirror/impact468/I/T/acel04t01im6.bam"
+    assert meta["bam_exists"] == 1
+    assert meta["bam_id"] == 900123
+    assert meta["file_type"] == "BAM"
+    assert meta["file_group"] == "ACELA_MIRROR"
+    assert meta["path_dms"] == "/dms/archive/acel04t01im6.bam"
+    assert meta["coverage"] == 512
+    # visible/schema are ignored (DECIDED 2026-12-16) — never stored.
+    assert "visible" not in meta
+    assert "schema" not in meta
+    # Column-mapped registry fields are not duplicated into metadata.
+    assert "change_seq" not in meta
+    assert "active" not in meta
+    assert "consent" not in meta
+
+
+def test_bam_registry_stale_change_seq_skipped(db):
+    # Accept: stale change_seq skipped — stored seq present AND incoming
+    # <= stored -> skip the write (per-row compare-and-skip).
+    first = dispatch(
+        db, BAM_REGISTRY, _bam_registry_message(change_seq=100, consent=False)
+    )
+    assert first["status"] == "ok"
+    # Equal sequence is stale (<=) — its consent flip must NOT apply.
+    equal = dispatch(
+        db, BAM_REGISTRY, _bam_registry_message(change_seq=100, consent=True)
+    )
+    assert equal["status"] == "skipped"
+    assert "change_seq" in equal["detail"]
+    # Strictly older is stale too.
+    older = dispatch(
+        db, BAM_REGISTRY, _bam_registry_message(change_seq=99, consent=True)
+    )
+    assert older["status"] == "skipped"
+    row = _get_registry_row(db)
+    assert row.change_seq == 100
+    assert row.consent is False
+    # A newer sequence applies normally.
+    newer = dispatch(
+        db, BAM_REGISTRY, _bam_registry_message(change_seq=101, consent=True)
+    )
+    assert newer["status"] == "ok"
+    row = _get_registry_row(db)
+    assert row.change_seq == 101
+    assert row.consent is True
+
+
+def test_bam_registry_accepts_when_stored_change_seq_missing(db):
+    # Accept: missing stored change_seq -> accept (legacy/backfill-blind
+    # rows must not be frozen out of the live feed).
+    db.add(Sample(
+        primary_id="P-00ACEL04-T01-IM6",
+        cmo_sample_name="P-00ACEL04-T01-IM6",
+        sample_type="DMP",
+        tumor_or_normal="TUMOR",
+        gene_panel="IMPACT468",
+        bait_set="IMPACT468",
+        file_group="DMP BAMs",
+    ))
+    db.commit()
+    result = dispatch(db, BAM_REGISTRY, _bam_registry_message(change_seq=5))
+    assert result["status"] == "ok"
+    row = _get_registry_row(db)
+    assert row.change_seq == 5
+
+
+def test_bam_registry_tombstone_unknown_bam_skipped(db, caplog):
+    # Accept: unknown-bam tombstone skipped — active=false for a sample
+    # we never saw is logged and skipped; a deletion event must never
+    # CREATE a row (the backfill exports only active=true).
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(
+            db, BAM_REGISTRY, _bam_registry_message(active=False, change_seq=7)
+        )
+    assert result["status"] == "skipped"
+    assert "tombstone" in result["detail"].lower()
+    assert _get_registry_row(db) is None
+    assert db.scalar(select(Sample).limit(1)) is None
+    assert "tombstone" in caplog.text.lower()
+
+
+def test_bam_registry_known_tombstone_stores_source_active_false(db):
+    # Accept: known tombstone stores source_active=false and KEEPS the
+    # row (never deleted — mirrors redacted semantics; C5 excludes it
+    # from new pairings).
+    created = dispatch(db, BAM_REGISTRY, _bam_registry_message(change_seq=1))
+    assert created["status"] == "ok"
+    killed = dispatch(
+        db, BAM_REGISTRY, _bam_registry_message(change_seq=2, active=False)
+    )
+    assert killed["status"] == "ok"
+    row = _get_registry_row(db)
+    assert row is not None
+    assert row.source_active is False
+    assert row.change_seq == 2
+
+
+def test_bam_registry_schema_int_one_is_known_no_warn(db, caplog):
+    # The live wire value is the INTEGER 1 (BamMessage.SCHEMA in
+    # mskcc/acela nats-bam-feed, verified 2026-12-22): known schema ->
+    # processed with NO forward-tolerance WARN.
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(db, BAM_REGISTRY, _bam_registry_message(schema=1))
+    assert result["status"] == "ok"
+    assert "unknown schema" not in caplog.text
+    assert _get_registry_row(db) is not None
+
+
+def test_bam_registry_unknown_schema_warns_and_continues(db, caplog):
+    # Accept: schema WARN — known values forward-tolerate; unknown ones
+    # WARN and keep processing, never reject.
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(
+            db, BAM_REGISTRY, _bam_registry_message(schema="FUTURE_SCHEMA_X")
+        )
+    assert result["status"] == "ok"
+    assert "unknown schema" in caplog.text
+    assert _get_registry_row(db) is not None
+    # A missing schema also warns and keeps processing (newer sequence so
+    # the row is not stale-skipped by the first dispatch's change_seq).
+    msg = _bam_registry_message(change_seq=101)
+    del msg["schema"]
+    with caplog.at_level(logging.WARNING, logger="syzygy.nats_ingest"):
+        result = dispatch(db, BAM_REGISTRY, msg)
+    assert result["status"] == "ok"
+    assert "unknown schema" in caplog.text
+
+
+def test_bam_registry_missing_sample_id_is_error(db):
+    # Malformed messages report an error result (router 422) — no crash,
+    # no row created.
+    msg = _bam_registry_message()
+    msg["metadata"] = {"type": "T"}  # no sample
+    result = dispatch(db, BAM_REGISTRY, msg)
+    assert result["status"] == "error"
+    assert "sample" in result["detail"]
+    result = dispatch(db, BAM_REGISTRY, {"schema": "IMPACT", "active": True})
+    assert result["status"] == "error"
+    assert db.scalar(select(Sample).limit(1)) is None
+
+
+def test_bam_registry_mirror_not_ok_sets_bam_exists_zero(db):
+    # bam_exists is 1 iff mirror_status == "OK" (the C3 flatten rule).
+    assert dispatch(
+        db, BAM_REGISTRY, _bam_registry_message(mirror_status="MISSING")
+    )["status"] == "ok"
+    row = _get_registry_row(db)
+    assert row.additional_metadata["bam_exists"] == 0
+
+
+def test_bam_registry_partial_message_never_clears_stored(db):
+    # A partial message without the optional top-level columns must not
+    # clear stored values (the handler carries only present keys; the
+    # translator's None rule + source-absent guards do the rest).
+    dispatch(db, BAM_REGISTRY, _bam_registry_message(change_seq=1))
+    msg = _bam_registry_message()
+    for key in ("consent", "active", "change_seq", "dmp_id", "cmo_id", "anon_id"):
+        del msg[key]
+    msg["metadata"] = {"sample": "P-00ACEL04-T01-IM6", "type": "T", "assay": "IM6"}
+    result = dispatch(db, BAM_REGISTRY, msg)
+    assert result["status"] == "ok"
+    row = _get_registry_row(db)
+    assert row.consent is True               # not cleared
+    assert row.source_active is True         # not tombstoned
+    assert row.change_seq == 1               # not cleared
+    # Name-parse imputation cannot help here: the ACELA patient id is
+    # not P-<digits>, so only the stored value survives.
+    assert row.patient__dmp == "P-00ACEL04"
+    assert row.anon_id == "acel04t01im6"     # not cleared

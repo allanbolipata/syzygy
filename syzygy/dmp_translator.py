@@ -40,6 +40,16 @@ record -> syzygy Sample):
                                                   carries it; else False —
                                                   see CONSENT below; NEVER
                                                   part_c_consent)
+    change_seq          -> change_seq            (BAM registry: ACELA's
+                                                  monotonic change counter —
+                                                  the per-row write guard;
+                                                  None when the record
+                                                  carries none)
+    active (bool)       -> source_active         (BAM registry: ACELA's
+                                                  active flag; False = source
+                                                  deletion — keep the row but
+                                                  never pair it (C5); None =
+                                                  legacy/active)
     bam_path            -> additional_metadata   (envelope bam path, verbatim)
     path_checks         -> additional_metadata   (envelope pathChecks, verbatim)
     bam_exists          -> additional_metadata   (1 iff path non-empty AND every
@@ -59,6 +69,17 @@ non-consented, matching the pre-wire placeholder behavior). It is NOT
 and must never drive ``Sample.consent`` (audited: the two diverge —
 part_c=1 implies consent=true, but 273k rows are consent=true with
 part_c=0).
+
+BAM REGISTRY (BAM_REGISTRY_TICKETS.md C2): the ACELA bam-registry feed
+carries three extra envelope-metadata keys the direct-DB export injects
+(next to ``consent``): ``change_seq`` (the monotonic change counter the
+live handler's compare-and-skip write guard needs — backfilled rows must
+be stamped or the guard is blind on them), ``active`` (the source-
+deletion flag: False keeps the row but excludes it from new pairings,
+C5), and ``bam_id`` (ACELA's bam.id — provenance only, stored verbatim
+in ``additional_metadata`` like file_type/file_group/path_dms; NOT a
+column). ``change_seq`` and ``active`` are column-mapped and therefore
+excluded from ``additional_metadata``; ``bam_id`` is not.
 
 ``bam_path`` / ``path_checks`` / ``bam_exists`` land in the JSON
 ``additional_metadata`` column (no migration — same precedent as
@@ -107,6 +128,11 @@ EXCLUDED_DMP_KEYS = (
     "assay",
     "anon_id",
     "consent",
+    # BAM registry (BAM_REGISTRY_TICKETS.md C2): column-mapped — the
+    # change_seq guard counter and the ACELA active flag (source_active);
+    # bam_id is NOT excluded (it stays verbatim in additional_metadata).
+    "change_seq",
+    "active",
 )
 
 
@@ -264,6 +290,19 @@ def to_dmp_sample_kwargs(sample_id: str, meta: dict) -> dict:
     # old placeholder behavior). part_c_consent NEVER drives this column;
     # it remains verbatim in additional_metadata.
     kw["consent"] = bool(meta["consent"]) if meta.get("consent") is not None else False
+    # BAM REGISTRY (BAM_REGISTRY_TICKETS.md C2): the export envelope's
+    # metadata injects change_seq / active / bam_id next to consent.
+    # change_seq is the ACELA monotonic change counter (the live
+    # handler's compare-and-skip write guard); active is the source-
+    # deletion flag (False = keep the row but never pair it, C5). Both
+    # map to their own columns (alembic 0009) and are excluded from
+    # additional_metadata; absent keys stay None — the caller's None
+    # rule skips them, so a partial record can never clear a stored
+    # value (NULL = legacy/active). bam_id is NOT column-mapped: it
+    # rides additional_metadata verbatim via unmapped_metadata.
+    kw["change_seq"] = meta.get("change_seq")
+    active = meta.get("active")
+    kw["source_active"] = bool(active) if active is not None else None
     return kw
 
 
