@@ -1010,6 +1010,19 @@ def handle_dmp_sample(
     existing row the stored ``tumor_or_normal`` is back-filled so the
     update can proceed.
 
+    Poison-pill guard (issue #52): ``samples.gene_panel`` is NOT NULL,
+    so a record that does not resolve to a gene panel cannot CREATE a
+    row — the INSERT would raise IntegrityError -> 500 -> the durable
+    consumer would redeliver the same message forever (one bad row
+    wedging the stream). Data-content failures cannot be fixed by
+    retry: such a record is SKIPPED (``status="skipped"`` — the router
+    200s anything but ``"error"``, so the consumer acks and moves on).
+    ``resolve_gene_panel`` passes any NON-EMPTY ``cmo_assay`` through
+    verbatim, so the guard fires only when ``cmo_assay`` is
+    absent/empty AND ``assay`` is absent/empty/not in ASSAY_MAPPING.
+    It is create-path only (``sample is None``): an existing row's
+    partial update is unaffected (the update loop skips None values).
+
     No pairing is triggered here: DMP pairing is driven by the
     reference-alignment strategy (tickets 3/8-5/8 of the series).
     """
@@ -1044,6 +1057,40 @@ def handle_dmp_sample(
         return {
             "status": "error",
             "detail": f"DMP record for {sample_id}: {exc}",
+        }
+
+    # Poison-pill guard (issue #52): gene_panel is NOT NULL, so a NEW row
+    # whose record does not resolve to a gene panel cannot be inserted —
+    # the IntegrityError would 500 the ingest endpoint and wedge the
+    # durable consumer in a redelivery loop. Data-content failures
+    # cannot be fixed by retry: skip + ack (status "skipped" -> router
+    # 200; never "error", which would keep the loop). A non-empty
+    # cmo_assay always resolves (resolve_gene_panel passes it through
+    # verbatim), so this fires only when cmo_assay is absent/empty AND
+    # assay is absent/empty/not in ASSAY_MAPPING. Create-path only:
+    # an existing row's partial update never clobbers (the update loop
+    # below skips None values), so it is unaffected. The raw cmo_assay /
+    # assay values are non-PHI and named in the WARN; the payload
+    # itself is never logged.
+    if sample is None and kwargs.get("gene_panel") is None:
+        logger.warning(
+            "nats dmp-sample: %s does not resolve to a gene panel "
+            "(cmo_assay=%r, assay=%r) — skipped, nothing created",
+            sample_id,
+            payload.get("cmo_assay"),
+            payload.get("assay"),
+        )
+        return {
+            "status": "skipped",
+            "summary": {
+                "sample_id": sample_id,
+                "action": "skipped_unresolvable_gene_panel",
+            },
+            "detail": (
+                f"DMP sample {sample_id} does not resolve to a gene panel "
+                "(no cmo_assay, and assay is missing or not in ASSAY_MAPPING) "
+                "— skipped, nothing created"
+            ),
         }
 
     if sample is None:
